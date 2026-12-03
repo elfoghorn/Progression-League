@@ -263,7 +263,7 @@ async function startSeason(env, { name, block = null, byUser = null }) {
   const cur = await currentSeason(db);
   let champ = null;
   // Games played on the day a release opens still count for the old season; the new one starts tomorrow
-  const ends = cur && cur.starts_on > t ? cur.starts_on : t, starts = addDays(ends, 1);
+  const ends = cur && cur.starts_on > t ? cur.starts_on : t, starts = cur ? addDays(ends, 1) : t;
   if (cur) {
     const st = await seasonStandings(db, { ...cur, ends_on: ends });
     champ = cur.champion_id || st.find(r => r.games > 0)?.user_id || null;
@@ -275,7 +275,7 @@ async function startSeason(env, { name, block = null, byUser = null }) {
   await audit(db, byUser, 'season_start', `${seasonName}${cur ? `; ${cur.name} ended` : ''}`);
   if (cur) {
     const w = champ ? await one(db, 'SELECT display_name FROM users WHERE id = ?', champ) : null;
-    await postToDiscord(env, `${w ? `🏆 **${w.display_name}** is the champion of **${cur.name}**!\n` : ''}**${seasonName}** starts tomorrow. Points reset; ELO ratings carry on.`);
+    await postToDiscord(env, `${w ? `🏆 **${w.display_name}** is the champion of **${cur.name}**!\n` : ''}**${seasonName}** starts ${starts === t ? 'today' : 'tomorrow'}. Points reset; ELO ratings carry on.`);
   }
 }
 
@@ -458,6 +458,80 @@ route('PUT', '/api/sets/:code', async ({ env, user, params, body }) => {
   return json({ ok: true });
 }, { admin: true });
 
+// ---- set card lists (from Scryfall, one page per call so each request stays small)
+const SF_HEADERS = { accept: 'application/json', 'user-agent': 'ProgressionLeague/1.0 (Cloudflare Worker)' };
+const scryfallBase = (env) => env.SCRYFALL_API || 'https://api.scryfall.com';
+
+// Fetches the next page of a set's card list into set_cards. Returns true once the whole set is in.
+async function loadSetPage(env, set) {
+  if (set.cards_loaded !== null && set.cards_loaded !== undefined) return true;
+  const db = env.DB, page = (set.cards_page || 0) + 1;
+  const url = `${scryfallBase(env)}/cards/search?q=${encodeURIComponent('e:' + set.code.toLowerCase())}&unique=cards&order=set&page=${page}`;
+  const res = await fetch(url, { headers: SF_HEADERS }).catch(() => null);
+  need(res && (res.ok || res.status === 404), 502, `Couldn't get the ${set.name} card list from Scryfall. Try again in a minute.`);
+  if (res.status === 404) {   // no cards (or no more pages): finish with whatever we have
+    await run(db, `UPDATE sets SET cards_page = ?, cards_loaded = (SELECT COUNT(*) FROM set_cards WHERE set_code = ?) WHERE code = ?`, page, set.code, set.code);
+    return true;
+  }
+  const data = await res.json();
+  const rows = new Map();
+  for (const c of data.data || []) { const k = normName(c.name); if (k && !rows.has(k)) rows.set(k, c.name); }
+  const list = [...rows], stmts = [];
+  for (let i = 0; i < list.length; i += 30) {
+    const part = list.slice(i, i + 30);
+    stmts.push(stmt(db, `INSERT OR IGNORE INTO set_cards (set_code, name_key, name) VALUES ${part.map(() => '(?,?,?)').join(',')}`,
+      ...part.flatMap(([k, n]) => [set.code, k, n])));
+  }
+  stmts.push(data.has_more
+    ? stmt(db, 'UPDATE sets SET cards_page = ? WHERE code = ?', page, set.code)
+    : stmt(db, `UPDATE sets SET cards_page = ?, cards_loaded = (SELECT COUNT(*) FROM set_cards WHERE set_code = ?) WHERE code = ?`, page, set.code, set.code));
+  await db.batch(stmts);
+  return !data.has_more;
+}
+
+route('POST', '/api/sets/:code/cards', async ({ env, params }) => {
+  const set = await one(env.DB, 'SELECT * FROM sets WHERE code = ?', str(params.code, 10).toUpperCase());
+  need(set, 404, 'Unknown set');
+  const done = await loadSetPage(env, set);
+  const now = await one(env.DB, 'SELECT cards_loaded, cards_page FROM sets WHERE code = ?', set.code);
+  return json({ code: set.code, done, cards: now.cards_loaded, page: now.cards_page });
+});
+
+// Which sets printed each card: { sets_for: { key: [codes] }, names: { key: "Scryfall name" } }
+route('POST', '/api/pool/match', async ({ env, body }) => {
+  const keys = [...new Set((Array.isArray(body.names) ? body.names : []).slice(0, 3000).map(n => normName(str(n, 150))).filter(Boolean))];
+  need(keys.length, 400, 'No cards to look up');
+  const rows = await all(env.DB, `SELECT set_code, name_key, name FROM set_cards WHERE name_key IN (SELECT value FROM json_each(?))`, JSON.stringify(keys));
+  const sets_for = {}, names = {};
+  for (const r of rows) { (sets_for[r.name_key] ||= []).push(r.set_code); names[r.name_key] = r.name; }
+  return json({ sets_for, names });
+});
+
+// Checks submissions against their sets' card lists in one query. Basic lands are allowed in any set.
+// budget.pages limits how many Scryfall pages one request may fetch for sets not loaded yet.
+async function checkPools(env, entries, budget) {
+  const db = env.DB;
+  for (const e of entries) {
+    while (e.set.cards_loaded === null) {
+      need(budget.pages-- > 0, 409, `Still fetching the ${e.set.name} card list from Scryfall. Submit again in a moment.`);
+      await loadSetPage(env, e.set);
+      e.set = await one(db, 'SELECT * FROM sets WHERE code = ?', e.set.code);
+    }
+    e.tally = tally(e.cards);
+  }
+  const pairs = entries.filter(e => e.set.cards_loaded).flatMap(e => [...e.tally.keys()].map(k => [e.set.code, k]));
+  const have = new Set(pairs.length ? (await all(db, `SELECT s.set_code, s.name_key FROM set_cards s
+      JOIN json_each(?) j ON s.set_code = json_extract(j.value, '$[0]') AND s.name_key = json_extract(j.value, '$[1]')`, JSON.stringify(pairs)))
+    .map(r => r.set_code + '|' + r.name_key) : []);
+  const at = new Date().toISOString();
+  return entries.map(e => ({
+    checked_at: at, set: e.set.code, total: countCards(e.cards), unique: e.tally.size, source: 'submission',
+    ...(e.set.cards_loaded ? { not_found: [...e.tally].filter(([k]) => !BASICS.has(k) && !have.has(e.set.code + '|' + k)).map(([, v]) => v.name) }
+      : { not_found: [], unchecked: true }),
+  }));
+}
+const notInSet = (chk, set) => `${chk.not_found.length === 1 ? '1 card wasn\'t' : chk.not_found.length + ' cards weren\'t'} printed in ${set.name}: ${chk.not_found.slice(0, 15).join(', ')}${chk.not_found.length > 15 ? '…' : ''}`;
+
 // ---- pool submissions
 route('GET', '/api/pool', async ({ env, url }) => {
   const status = url.searchParams.get('status');
@@ -487,8 +561,10 @@ route('POST', '/api/pool', async ({ env, user, body }) => {
   const cards = parseList(text).cards;
   need(cards.length, 400, 'No cards found in that list');
   const forUser = user.role === 'admin' && body.user_id ? intOrNull(body.user_id) : user.id;
-  const r = await run(env.DB, 'INSERT INTO pool_submissions (user_id, set_code, raw_text, card_count) VALUES (?,?,?,?)',
-    forUser, set.code, text, countCards(cards));
+  const [chk] = await checkPools(env, [{ set, cards }], { pages: 2 });
+  need(!chk.not_found.length, 400, notInSet(chk, set));
+  const r = await run(env.DB, 'INSERT INTO pool_submissions (user_id, set_code, raw_text, card_count, check_json) VALUES (?,?,?,?,?)',
+    forUser, set.code, text, countCards(cards), JSON.stringify(chk));
   return json({ id: r.meta.last_row_id });
 });
 
@@ -511,9 +587,19 @@ route('POST', '/api/pool/bulk', async ({ env, user, body }) => {
     const text = String(it.raw_text || '').slice(0, 200000);
     const cards = parseList(text).cards;
     need(cards.length, 400, `No cards found for ${set.name}`);
-    rows.push({ code, text, count: countCards(cards), name: set.name });
+    rows.push({ code, text, count: countCards(cards), name: set.name, set, cards });
   }
-  await db.batch(rows.map(r => stmt(db, 'INSERT INTO pool_submissions (user_id, set_code, raw_text, card_count) VALUES (?,?,?,?)', forUser, r.code, r.text, r.count)));
+  // Every card must have been printed in its set; report all problems at once
+  const checks = await checkPools(env, rows, { pages: 2 });
+  const problems = rows.map((r, i) => checks[i].not_found.length ? notInSet(checks[i], r.set) : null).filter(Boolean);
+  need(!problems.length, 400, problems.join('. '));
+  const ins = [];   // 15 rows per statement keeps under D1's 100 bound values and its per-request query limit
+  for (let i = 0; i < rows.length; i += 15) {
+    const part = rows.slice(i, i + 15);
+    ins.push(stmt(db, `INSERT INTO pool_submissions (user_id, set_code, raw_text, card_count, check_json) VALUES ${part.map(() => '(?,?,?,?,?)').join(',')}`,
+      ...part.flatMap(r => [forUser, r.code, r.text, r.count, JSON.stringify(checks[rows.indexOf(r)])])));
+  }
+  await db.batch(ins);
   const made = await all(db, `SELECT id, set_code, card_count FROM pool_submissions WHERE user_id = ? AND status = 'pending' ORDER BY id DESC LIMIT ?`, forUser, rows.length);
   if (forUser !== user.id) await audit(db, user.id, 'pool_bulk_for_player', `user #${forUser}: ${rows.map(r => r.code).join(', ')}`);
   return json({ created: made.reverse() });
@@ -1409,6 +1495,25 @@ route('PUT', '/api/releases/:block', async ({ env, user, params, body }) => {
   if (body.released === true && !hadSeason && body.new_season !== false) await startSeason(env, { block, byUser: user.id });
   if (body.released === true) await postToDiscord(env, `📦 **${block}** is open! Open your boosters in Draftmancer and submit your pools:\n${sets.map(s => s.name).join(', ')}${env.SITE_URL ? `\n${env.SITE_URL.replace(/\/$/, '')}/#/pool` : ''}`);
   return json({ ok: true });
+}, { admin: true });
+
+// Fill every release's opening month from a start month and a gap, in release order. clear: true empties them all.
+route('POST', '/api/releases/schedule', async ({ env, user, body }) => {
+  const db = env.DB;
+  const blocks = (await all(db, `SELECT league_block AS name, MIN(sort_order) AS o FROM sets WHERE league_block IS NOT NULL GROUP BY league_block ORDER BY o`)).map(b => b.name);
+  if (body.clear) {
+    await run(db, 'UPDATE sets SET league_release = NULL');
+    await audit(db, user.id, 'release_schedule', 'cleared all release dates');
+    return json({ ok: true, months: {} });
+  }
+  need(/^\d{4}-\d{2}$/.test(body.start || ''), 400, 'Pick the month the first release opens');
+  const gap = intOrNull(body.gap);
+  need(gap && gap >= 1 && gap <= 24, 400, 'The gap must be between 1 and 24 months');
+  const [y, m] = body.start.split('-').map(Number), months = {};
+  blocks.forEach((b, i) => { const t = (y * 12 + m - 1) + i * gap; months[b] = `${Math.floor(t / 12)}-${String(t % 12 + 1).padStart(2, '0')}`; });
+  await db.batch(blocks.map(b => stmt(db, 'UPDATE sets SET league_release = ? WHERE league_block = ?', months[b], b)));
+  await audit(db, user.id, 'release_schedule', `from ${body.start}, every ${gap} months`);
+  return json({ ok: true, months });
 }, { admin: true });
 
 route('POST', '/api/releases', async ({ env, user, body }) => {

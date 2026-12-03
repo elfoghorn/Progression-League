@@ -4,6 +4,14 @@ Each version is named after the next set in the league's progression order, star
 
 Versions are `major.minor.patch`: a new feature set bumps the middle number, a fix-only update bumps the last.
 
+## 0.6.0, Revised (3 Dec 2026)
+- **Whole-pool upload:** paste everything at once, or pick several files. Each card's set comes from its set code, a set named on a line above it, the file name, or the open set that printed it. Cards printed in more than one open set can be moved before submitting.
+- **Checked on submission:** every card must have been printed in its set, using Scryfall's card list for that set (fetched once per set and kept). Basic lands are allowed in any set. Organisers see "Checked automatically when submitted" on each pool.
+- **Fresh dates:** every release month and the placeholder seasons are cleared. Games, pools and events are kept.
+- **Release planner** in Console → Releases: a start month plus a gap (2, 3, 4 or 6 months, or any other) fills in every release, and each one can still be changed by hand. *Clear all dates* empties them.
+- **Start the league** in Console → Seasons starts Season 1 today. The front page says the season hasn't started until then.
+- Database migration `0006_set_cards_and_dates.sql` (runs automatically on deploy).
+
 ## 0.5.0, Antiquities (3 Dec 2026)
 - **Seasons:** opening a release for the first time ends the current season, crowns its points leader and starts a new season the next day. Points reset; ratings carry over.
 - **ELO ratings** for every player, shown on the front page and used to level pods.

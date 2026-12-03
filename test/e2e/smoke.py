@@ -22,6 +22,7 @@ call('POST','/auth/login',{'username':'lewis','password':'wrong'},expect=401)
 _,t=call('POST','/auth/login',{'username':'LEWIS','password':'password1'}); assert t
 
 pool="Deck\n1 Lord of the Pit (LEA) 116\n2 Dark Ritual (LEA) 98\n1 Sol Ring (LEA) 274\n1 Demonic Tutor (LEA) 99\n1 Juggernaut (LEA) 256\n\nSideboard\n1 Darkpact (LEA) 97\n1 Swamp (LEA) 292\n"
+while not call('POST','/sets/LEA/cards',tok=toks['lewis'])[0]['done']: pass
 p,_=call('POST','/pool',{'set_code':'LEA','raw_text':pool},tok=toks['lewis']); 
 call('POST','/pool',{'set_code':'VIS','raw_text':pool},tok=toks['lewis'],expect=400)  # not released
 call('POST',f"/pool/{p['id']}/review",{'status':'verified'},tok=toks['lewis'],expect=403)

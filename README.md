@@ -11,7 +11,9 @@ The look is the "Binder": a collector's binder with divider tabs for each sectio
   - Decks show as card images grouped by type, or as a plain list.
   - Every deck is checked against the owner's *verified* pool and the ban list. A deck with cards outside the pool, banned cards, the wrong card count or duplicates gets a red flag on its sleeve, in pods and in the console's **Decks with problems** list. Flags update when a pool is verified or a ban changes.
   - **Copy for Playgroup** puts a plain list on the clipboard to paste into Playgroup Live's deck import.
-- **Card pool submissions:** players upload the Draftmancer sealed export for each set, or several sets at once with **Bulk upload** (one file per set, the set worked out from the file name). Organisers review it as card images.
+- **Card pool submissions:** players paste their **whole pool** at once (or pick several files), or upload one set at a time. Organisers review each set's pool as card images.
+  - Each card's set comes from its set code (`(ARN)` or `[ARN]`), a set named on its own line above it (`Alpha`, `# Arabian Nights`), the file name, or else the open set that printed it. Cards printed in more than one open set go with the rest of the list and can be moved before submitting.
+  - **Checked on submission:** every card must have been printed in its set, against Scryfall's card list for that set. Lists are fetched once per set and kept in the database (`set_cards`). Basic lands are allowed in any set. A set Scryfall has no list for is saved and marked for the organisers to check.
   - **Check against Scryfall** confirms every card was actually printed in that set.
   - Organisers then verify or reject it with a note. Duplicate submissions for the same set get flagged.
 - **Games:** anyone in a game can log it (date, length, platform, table link, each player's deck, winner).
@@ -43,6 +45,7 @@ The look is the "Binder": a collector's binder with divider tabs for each sectio
   - **Bans:** who's on ban/unban duty, record bans, unbans and picks.
   - **Players:** roles, password resets and the weekly-pods switch, plus a JSON backup.
   - **Activity:** the audit log.
+- **Starting the league:** Console → Seasons → *Start the league* begins Season 1 today. Console → Releases has a planner: pick the first release's month and a gap (2, 3, 4, 6 months or any other) to fill in every release's opening month, then change any one by hand. The first weekly pods date is in Console → Pods & games.
 - **Seasons:** each release is a season. Opening a release for the first time ends the current season (games played that day still count), crowns its points leader unless an organiser picked a champion, and starts the next season the following day. Points reset; ratings carry on.
   - Points default to win 3, draw (nobody won) 1, bye 1, editable in the console's **Seasons** tab, which also renames seasons, sets champions and can start a season by hand.
 - **Ratings:** a multiplayer ELO everyone starts at 1500. The winner of a pod beats each other player; the others draw with each other. It carries across seasons and is what keeps levelled pods even.
@@ -107,6 +110,8 @@ npm test           # pod-making unit tests (sizing, byes rotation, mixing, CPU b
 # run the daily job by hand while `npm run dev` is running
 curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=0+7+*+*+*"
 ```
+
+To test pool checks without reaching Scryfall, run `python3 test/e2e/scryfall_mock.py` and add `SCRYFALL_API=http://127.0.0.1:9998` to `.dev.vars`. `test/e2e/pool.py` uses it.
 
 ## Updating the set list
 

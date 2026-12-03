@@ -13,6 +13,7 @@ export const BASICS = new Set([
 export function normName(name) {
   return String(name || '')
     .normalize('NFKD').replace(/[̀-ͯ]/g, '')
+    .replace(/æ/gi, 'ae')
     .replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
     .split(/\s*\/\/?\s*/)[0]           // match split/MDFC cards on their front face
     .toLowerCase().replace(/\s+/g, ' ').trim();

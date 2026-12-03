@@ -1,5 +1,5 @@
 // Progression League — browser app (no build step)
-import { parseList, deckCards, normName, countCards } from './cardlist.js';
+import { parseList, deckCards, normName, countCards, BASICS } from './cardlist.js';
 
 // ================================================================ utilities
 class Raw { constructor(s) { this.s = s; } toString() { return this.s; } }
@@ -260,7 +260,7 @@ pages.dashboard = async () => {
           <div class="tl-sets">${ss.map((s) => html`<a href="#/sets" class="tl-set ${s.released ? 'open' : 'future'}" title="${s.name} — ${s.boosters} boosters">
             <span class="code">${s.code}</span><span>${s.name.replace(/\s*\(.*\)/, '')}</span></a>`)}</div></div>`; })}
       </div>`;
-  const nextLine = next ? html`${next.league_block} arrives ${monthFmt(next.league_release)} with ${nextBlock.map((s) => s.name).join(', ')}.` : '';
+  const nextLine = next ? html`${next.league_block} ${next.league_release ? `arrives ${monthFmt(next.league_release)}` : 'is next'} with ${nextBlock.map((s) => s.name).join(', ')}.` : '';
   main.innerHTML = String(html`
     ${myPod ? html`<section class="section">
       <div class="head-row"><h1>Pod ${myPod.pod_no} · your table</h1>
@@ -334,7 +334,8 @@ function seasonBoard(se, d) {
       <div class="tabs" role="tablist" style="margin:0;border:none"><button role="tab" aria-selected="true" data-board="season">This season</button><button role="tab" aria-selected="false" data-board="elo">All-time rating</button></div></div>
     ${last ? html`<p class="muted" style="margin-top:-.4rem"><small>${last.name} champion: <b>${last.champion_name}</b></small></p>` : ''}
     <div data-boardpanel="season">
-    ${rows.length ? html`
+    ${!cur ? empty(isAdmin() ? html`Season 1 hasn't started. Start it from the <a href="#/admin?tab=seasons">console</a> when you're ready.` : 'Season 1 hasn\'t started yet. Points count from the first day of the season.')
+    : rows.length ? html`
       <div class="podium">${rows.slice(0, 3).map((s, i) => sleeve(s, {
         seat: ['1st', '2nd', '3rd'][i], href: `#/player/${s.id}`, me: isMe(s.id),
         text: html`<b>${s.points} pts</b> · ${s.wins}–${s.losses}${s.draws ? '–' + s.draws : ''}<br>Rating ${s.elo}`,
@@ -642,8 +643,11 @@ pages.deckForm = async ({ id }) => {
 };
 
 // ---------- card pool
-// Bulk pool upload helpers: work out each card's set from its "(SET)" code, else from the file name
+// Whole-pool upload. Each card's set comes from (in order): its own set code, like "(LEA)" or "[LEA]";
+// a set named on a line of its own above it ("Alpha", "## Arabian Nights", "LEA:"); the file name;
+// or, failing those, whichever open set printed it (from Scryfall's card lists).
 const squash = (x) => String(x || '').toLowerCase().replace(/\s*\(.*\)/, '').replace(/[^a-z0-9]/g, '');
+const POOL_SECTION = /^(?:\/\/\s*)?(commanders?|companions?|deck|main(?:board)?|side(?:board)?|maybe(?:board)?|considering|tokens?)\s*:?\s*(?:\(\d+\))?\s*$/i;
 function setFromFilename(fname, sets) {
   const base = fname.replace(/\.[^.]+$/, '');
   const tokens = base.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -652,50 +656,122 @@ function setFromFilename(fname, sets) {
     || [...sets].sort((x, y) => squash(y.name).length - squash(x.name).length).find((s) => squash(s.name).length > 3 && squash(base).includes(squash(s.name)))
     || null;
 }
-function planBulk(sources, sets, overrides) {
-  const byCode = new Map(sets.map((s) => [s.code, s]));
-  const groups = new Map(), loose = [];
+function headingSet(line, sets) {
+  if (/^\d/.test(line) || POOL_SECTION.test(line)) return null;
+  const t = line.replace(/^[#/=*\-\s]+|[:=*\-\s]+$/g, '').replace(/\s*\(\d+(?:\s*cards?)?\)$/i, '').replace(/^set\s*:?\s*/i, '').trim();
+  if (!t || t.length > 60) return null;
+  const byCode = sets.find((s) => s.code.toLowerCase() === t.toLowerCase());
+  if (byCode) return byCode;
+  const q = squash(t);
+  if (q.length < 4) return null;
+  const exact = sets.find((s) => squash(s.name) === q);
+  if (exact) return exact;
+  const part = sets.filter((s) => squash(s.name).includes(q));
+  return part.length === 1 ? part[0] : null;
+}
+// -> [{ id, key, name, qty, stated (set code or null), how: 'code' | 'heading' | 'file' | null }]
+function parsePool(sources, sets) {
+  const known = new Set(sets.map((s) => s.code)), items = new Map();
   for (const src of sources) {
-    const guess = overrides[src.name] ? byCode.get(overrides[src.name]) : setFromFilename(src.name, sets);
-    let noCode = 0;
-    for (const c of parseList(src.text).cards) {
-      const code = c.set && byCode.has(c.set) ? c.set : c.set ? c.set : guess?.code;
-      if (!code) { noCode += c.qty; continue; }
-      if (!groups.has(code)) groups.set(code, { code, set: byCode.get(code), cards: [], files: new Set() });
-      const g = groups.get(code); g.cards.push({ ...c, set: code }); g.files.add(src.name);
+    let current = src.file ? setFromFilename(src.name, sets) : null, how = current ? 'file' : null;
+    for (const raw of src.text.replace(/\r/g, '').split('\n')) {
+      const line = raw.trim();
+      if (!line) continue;
+      const h = headingSet(line, sets);
+      if (h) { current = h; how = 'heading'; continue; }
+      const fixed = line.replace(/\s*\[([A-Za-z0-9]{2,6})\]\s*$/, (m, c) => known.has(c.toUpperCase()) ? ` (${c})` : m);
+      const c = parseList(fixed).cards[0];
+      if (!c) continue;
+      const own = c.set && known.has(c.set) ? c.set : null;
+      const stated = own || current?.code || null;
+      const key = normName(c.name), id = key + '|' + (stated || '');
+      const it = items.get(id) || { id, key, name: c.name, qty: 0, stated, how: own ? 'code' : stated ? how : null };
+      it.qty += c.qty; items.set(id, it);
     }
-    if (noCode) loose.push({ name: src.name, count: noCode });
   }
-  const rows = [...groups.values()].map((g) => ({ ...g, count: countCards(g.cards), text: g.cards.map((c) => `${c.qty} ${c.name} (${c.set})`).join('\n') }))
-    .sort((x, y) => (x.set?.sort_order ?? 1e6) - (y.set?.sort_order ?? 1e6));
-  return { rows, loose };
+  return [...items.values()];
+}
+// Fetch any missing set card lists from Scryfall, a page per call (only ever needed once per set)
+async function ensureSetCards(sets, codes, progress) {
+  const todo = sets.filter((s) => codes.includes(s.code) && s.cards_loaded == null);
+  for (let i = 0; i < todo.length; i++) {
+    progress?.(i, todo.length, todo[i]);
+    for (let n = 0; n < 30; n++) {
+      const r = await api('POST', `/sets/${todo[i].code}/cards`);
+      if (r.done) { todo[i].cards_loaded = r.cards ?? 0; break; }
+      await sleep(120);
+    }
+  }
+}
+// Works out every card's set. choices: id -> set code, or 'skip' to leave it out.
+function resolvePool(items, match, sets, choices) {
+  const byCode = new Map(sets.map((s) => [s.code, s]));
+  const can = (code) => { const s = byCode.get(code); return s && (s.released || isAdmin()); };
+  const candidates = sets.filter((s) => s.released);
+  const order = (codes) => [...codes].sort((a, b) => byCode.get(a).sort_order - byCode.get(b).sort_order);
+  const rows = items.map((it) => {
+    const printed = (match.sets_for[it.key] || []).filter((c) => byCode.has(c));
+    const basic = BASICS.has(it.key), name = match.names[it.key] || it.name;
+    const r = { ...it, name, printed: order(printed), basic };
+    if (it.stated) {
+      const st = byCode.get(it.stated);
+      if (!can(it.stated)) return { ...r, status: 'closed', options: order(printed.filter(can)) };
+      if (basic || printed.includes(it.stated) || st.cards_loaded === 0) return { ...r, status: 'ok', assigned: it.stated };
+      return { ...r, status: 'wrong', options: order(printed.filter(can)) };
+    }
+    const opts = basic ? candidates.map((s) => s.code) : order(printed.filter((c) => candidates.some((s) => s.code === c)));
+    if (!opts.length) return { ...r, status: 'missing', options: [] };
+    if (opts.length === 1) return { ...r, status: 'auto', assigned: opts[0] };
+    return { ...r, status: 'multi', options: opts };
+  });
+  // Cards printed in several open sets go where most of the upload already is, else the earliest set
+  const weight = new Map();
+  for (const r of rows) if (r.assigned) weight.set(r.assigned, (weight.get(r.assigned) || 0) + r.qty);
+  for (const r of rows) if (r.status === 'multi') {
+    const used = r.options.filter((c) => weight.has(c));
+    r.assigned = used.length ? used.sort((a, b) => weight.get(b) - weight.get(a))[0] : r.options[0];
+  }
+  for (const r of rows) {
+    const ch = choices.get(r.id);
+    if (ch === 'skip') { r.assigned = null; r.skipped = true; }
+    else if (ch) { r.assigned = ch; r.chosen = true; }
+  }
+  return rows;
 }
 
 pages.pool = async (_, q) => {
   if (!state.user) return needLogin();
   const [me, sets, users] = await Promise.all([api('GET', '/users/' + state.user.id), api('GET', '/sets'), isAdmin() ? api('GET', '/users') : []]);
   const open = sets.filter((s) => s.released || isAdmin());
+  const byCode = new Map(sets.map((s) => [s.code, s]));
   const done = new Set(me.pool.filter((p) => p.status !== 'rejected').map((p) => p.set_code));
-  const mode = q.get('mode') === 'one' ? 'one' : 'bulk';
+  const mode = q.get('mode') === 'one' ? 'one' : 'all';
   const forWho = isAdmin() ? html`<div class="field"><label for="for-who">Submitting for</label><select id="for-who" name="user_id"><option value="">Me</option>${users.map((u) => html`<option value="${u.id}">${u.display_name}</option>`)}</select></div>` : '';
   main.innerHTML = String(html`<h1>My card pool</h1>
     <div class="grid two">
       <div>
         <div class="tabs" role="tablist">
-          <button role="tab" aria-selected="${mode === 'bulk'}" data-mode="bulk">Several sets at once</button>
+          <button role="tab" aria-selected="${mode === 'all'}" data-mode="all">Whole pool</button>
           <button role="tab" aria-selected="${mode === 'one'}" data-mode="one">One set</button>
         </div>
-        ${mode === 'bulk' ? html`<form class="panel" id="bulk-form">
-          <p style="margin-top:0">Pick all your Draftmancer exports at once, one .txt per set, or paste one long list. Each card's set is worked out from its set code, like <code>(LEA)</code>, or from the file name. Check the table, then submit them all.</p>
+        ${mode === 'all' ? html`<form class="panel" id="bulk-form">
+          <p style="margin-top:0">Paste your whole pool in one go, or pick several files. Each card is matched to its set and checked against Scryfall's list for that set before anything is sent to the organisers.</p>
+          <details style="margin-bottom:1rem"><summary>How cards are matched to sets</summary>
+            <ul style="margin:.5rem 0 0">
+              <li>A set code after the card: <code>1 Juzám Djinn (ARN)</code> or <code>[ARN]</code>.</li>
+              <li>A set named on its own line, with the cards under it: <code>Alpha</code>, <code># Arabian Nights</code> or <code>ATQ:</code>.</li>
+              <li>The file name, like <code>Antiquities.txt</code>.</li>
+              <li>Otherwise, the open set that printed it. Cards printed in more than one open set (Alpha, Beta and Unlimited share most cards) are put with the rest of your list, and you can change them before submitting.</li>
+            </ul></details>
           ${forWho}
-          <div class="field"><label for="bulk-files">Files</label><input id="bulk-files" type="file" accept=".txt,text/plain" multiple></div>
-          <div class="field"><label for="bulk-paste">Or paste a list <span class="hint">— cards need their set code, e.g. 1 Juggernaut (ATQ) 59</span></label>
-            <textarea id="bulk-paste" style="min-height:140px" placeholder="1 Lord of the Pit (LEA) 116&#10;1 Juggernaut (ATQ) 59&#10;1 Erhnam Djinn (ARN) 48"></textarea></div>
-          <div id="bulk-preview"></div>
+          <div class="field"><label for="bulk-paste">Card list</label>
+            <textarea id="bulk-paste" style="min-height:200px" placeholder="Alpha&#10;1 Lord of the Pit&#10;2 Dark Ritual&#10;&#10;Arabian Nights&#10;1 Juzám Djinn&#10;&#10;1 Mishra's Factory (ATQ)"></textarea></div>
+          <div class="field"><label for="bulk-files">Or files <span class="hint">— one or more .txt exports</span></label><input id="bulk-files" type="file" accept=".txt,text/plain" multiple></div>
+          <div id="bulk-preview" aria-live="polite"></div>
           <p class="form-error"></p>
-          <button class="primary" type="submit" id="bulk-submit" disabled>Submit all</button>
+          <button class="primary" type="submit" id="bulk-submit" disabled>Submit</button>
         </form>` : html`<form class="panel" id="pool-form">
-          <p style="margin-top:0" class="muted">Open one set at a time in Draftmancer's Sealed mode with the number of boosters shown, export the .txt and upload it here. An organiser checks it, then the cards count as yours.</p>
+          <p style="margin-top:0" class="muted">Open one set in Draftmancer's Sealed mode with the number of boosters shown, export the .txt and upload it here. Every card is checked against Scryfall's list for the set, then an organiser verifies it.</p>
           ${forWho}
           <div class="field"><label for="one-set">Set</label><select id="one-set" name="set_code" required><option value="">Choose a set…</option>
             ${[...new Set(open.map((s) => s.league_block || 'Not scheduled'))].map((b) => html`<optgroup label="${b}">${open.filter((s) => (s.league_block || 'Not scheduled') === b).map((s) => html`<option value="${s.code}">${s.name} (${s.code}) — ${s.boosters ?? '?'} boosters${done.has(s.code) ? ' — already submitted' : ''}</option>`)}</optgroup>`)}
@@ -718,50 +794,102 @@ pages.pool = async (_, q) => {
     const ta = $('[name=raw_text]');
     readFileInto($('#file'), ta);
     ta.addEventListener('input', () => { const n = countCards(parseList(ta.value).cards); $('#count').textContent = n ? `${n} cards found` : ''; });
-    onSubmit($('#pool-form'), async (f) => { const r = await api('POST', '/pool', f); toast('Submitted for verification'); location.hash = '#/pool/' + r.id; });
+    onSubmit($('#pool-form'), async (f) => {
+      $('#count').textContent = 'Checking the cards against Scryfall…';
+      await ensureSetCards(sets, [f.set_code]);
+      const r = await api('POST', '/pool', f); toast('Submitted for verification'); location.hash = '#/pool/' + r.id;
+    });
     return;
   }
 
-  // ---- bulk
-  let files = [], plan = { rows: [], loose: [] };
-  const overrides = {}, skip = new Set();
-  const sourcesNow = () => [...files, ...($('#bulk-paste').value.trim() ? [{ name: 'Pasted list', text: $('#bulk-paste').value }] : [])];
-  const problem = (r) => !r.set ? `${r.code} isn't a league set` : (!r.set.released && !isAdmin()) ? `${r.set.name} isn't open yet` : '';
-  const render = () => {
-    plan = planBulk(sourcesNow(), sets, overrides);
-    const ready = plan.rows.filter((r) => !problem(r) && !skip.has(r.code));
-    $('#bulk-preview').innerHTML = String(plan.rows.length || plan.loose.length ? html`
-      ${plan.rows.length ? html`<div class="table-wrap" style="margin-bottom:1rem"><table>
-        <thead><tr><th>Submit</th><th>Set</th><th class="num">Cards</th><th>From</th><th>Notes</th></tr></thead>
-        <tbody>${plan.rows.map((r) => { const bad = problem(r); return html`<tr>
-          <td><input type="checkbox" data-row="${r.code}" ${bad ? 'disabled' : skip.has(r.code) ? '' : 'checked'} aria-label="Submit ${r.set?.name || r.code}"></td>
-          <td><b>${r.set?.name || r.code}</b> <small class="muted">${r.code}</small>${r.set?.boosters ? html`<br><small class="muted">${r.set.boosters} boosters</small>` : ''}</td>
-          <td class="num">${r.count}</td>
-          <td><small>${[...r.files].join(', ')}</small></td>
-          <td>${bad ? html`<span class="pill rejected">${bad}</span>` : ''}
-            ${done.has(r.code) ? html`<span class="pill pending">Already submitted — this adds another</span>` : ''}
-            ${r.files.size > 1 ? html`<span class="pill">Combined from ${r.files.size} files</span>` : ''}</td></tr>`; })}</tbody></table></div>` : ''}
-      ${plan.loose.map((l) => html`<div class="panel alert row" style="margin-bottom:.8rem">
-        <span style="flex:1"><b>${plural(l.count, 'card')}</b> in <b>${l.name}</b> have no set code, and the file name doesn't say which set.</span>
-        <label for="ov-${l.name}" style="margin:0">Set</label>
-        <select id="ov-${l.name}" data-override="${l.name}" style="width:auto"><option value="">Choose…</option>${open.map((s) => html`<option value="${s.code}">${s.name} (${s.code})</option>`)}</select></div>`)}
-      <p class="muted"><b>${plural(ready.length, 'set')}</b> ready, ${plural(ready.reduce((n, r) => n + r.count, 0), 'card')} in total.</p>`
-      : '');
-    $('#bulk-submit').disabled = !ready.length;
-    $('#bulk-submit').textContent = ready.length ? `Submit ${plural(ready.length, 'set')}` : 'Submit all';
-    for (const c of $$('[data-row]')) c.onchange = () => { c.checked ? skip.delete(c.dataset.row) : skip.add(c.dataset.row); render(); };
-    for (const sel of $$('[data-override]')) sel.onchange = () => { if (sel.value) { overrides[sel.dataset.override] = sel.value; render(); } };
+  // ---- whole pool
+  let files = [], rows = [], groups = [], run = 0;
+  const choices = new Map(), skipSet = new Set();
+  const out = $('#bulk-preview'), btn = $('#bulk-submit');
+  const sources = () => [...files, ...($('#bulk-paste').value.trim() ? [{ name: 'Pasted list', text: $('#bulk-paste').value }] : [])];
+  const setName = (c) => byCode.get(c)?.name.replace(/\s*\(.*\)/, '') || c;
+  const fullName = (c) => byCode.get(c)?.name || c;
+  const blocking = (r) => !r.skipped && !r.chosen && ['wrong', 'missing', 'closed'].includes(r.status);
+  const pick = (r, label) => html`<select data-choose="${r.id}" aria-label="${label}" style="width:auto;padding:.2rem .4rem">
+      ${r.chosen || r.status === 'multi' || r.status === 'auto' ? '' : html`<option value="">Choose…</option>`}
+      ${r.options.map((c) => html`<option value="${c}" ${r.assigned === c ? 'selected' : ''}>${fullName(c)}</option>`)}
+      <option value="skip" ${r.skipped ? 'selected' : ''}>Leave it out</option></select>`;
+  const cardRow = (r, note) => html`<li style="margin:.25rem 0">${r.qty} <span class="cardname" data-card="${r.name}">${r.name}</span> ${note}</li>`;
+  const list = (title, open, items, hint, extra = '') => items.length ? html`<details class="panel" style="margin-bottom:.8rem" ${open ? 'open' : ''}>
+      <summary><b>${title}</b></summary>${hint ? html`<p class="muted" style="margin:.5rem 0"><small>${hint}</small></p>` : ''}${extra}
+      <ul style="list-style:none;padding:0;margin:.5rem 0 0">${items}</ul></details>` : '';
+
+  const draw = () => {
+    const live = rows.filter((r) => r.assigned && !r.skipped);
+    const by = new Map();
+    for (const r of live) { if (!by.has(r.assigned)) by.set(r.assigned, []); by.get(r.assigned).push(r); }
+    groups = [...by].map(([code, rs]) => ({ code, rows: rs, count: rs.reduce((n, r) => n + r.qty, 0) }))
+      .sort((a, b) => byCode.get(a.code).sort_order - byCode.get(b.code).sort_order);
+    const wrong = rows.filter((r) => r.status === 'wrong' || r.status === 'closed'), missing = rows.filter((r) => r.status === 'missing');
+    const multi = rows.filter((r) => r.status === 'multi'), auto = rows.filter((r) => r.status === 'auto');
+    const blockers = rows.filter(blocking).length;
+    const ready = groups.filter((g) => !skipSet.has(g.code));
+    const multiSets = [...new Set(multi.flatMap((r) => r.options))].sort((a, b) => byCode.get(a).sort_order - byCode.get(b).sort_order);
+    out.innerHTML = String(html`
+      ${groups.length ? html`<div class="table-wrap" style="margin-bottom:1rem"><table>
+        <thead><tr><th>Submit</th><th>Set</th><th class="num">Cards</th><th>Notes</th></tr></thead>
+        <tbody>${groups.map((g) => { const s = byCode.get(g.code); return html`<tr>
+          <td><input type="checkbox" data-set="${g.code}" ${skipSet.has(g.code) ? '' : 'checked'} aria-label="Submit ${s.name}"></td>
+          <td><b>${s.name}</b> <small class="muted">${g.code}</small>${s.boosters ? html`<br><small class="muted">${s.boosters} boosters</small>` : ''}</td>
+          <td class="num">${g.count}</td>
+          <td>${s.cards_loaded === 0 ? html`<span class="pill pending">Scryfall has no list for this set, so the organisers will check it</span>` : html`<span class="pill verified">Every card printed in ${g.code}</span>`}
+            ${done.has(g.code) ? html` <span class="pill pending">Already submitted, this adds another</span>` : ''}</td></tr>`; })}</tbody></table></div>` : ''}
+      ${list(`${plural(wrong.length, 'card')} not printed in the set given`, true,
+        wrong.map((r) => cardRow(r, html`<small class="muted">— ${r.status === 'closed' ? `${setName(r.stated)} isn't open yet` : `listed under ${setName(r.stated)}`}${r.options.length ? '. Move to' : ', and no open set printed it'}</small> ${pick(r, 'Set for ' + r.name)}`)),
+        'Pick the set it came from, or leave it out.')}
+      ${list(`${plural(missing.length, 'card')} not found in any open set`, true,
+        missing.map((r) => cardRow(r, html`<label style="display:inline;font-weight:400;margin-left:.4rem"><input type="checkbox" data-skip="${r.id}" ${r.skipped ? 'checked' : ''}> Leave it out</label>`)),
+        'Check the spelling, or add the set code if it’s from a set that isn’t open yet. To fix a card, edit the list above.')}
+      ${list(`${plural(multi.length, 'card')} printed in more than one open set`, multi.length <= 25,
+        multi.map((r) => cardRow(r, pick(r, 'Set for ' + r.name))),
+        'These have no set code or heading, and more than one open set printed them. They’ve been put with the rest of your list. Change any that came from another set.',
+        multiSets.length ? html`<div class="row" style="margin-top:.4rem"><label for="multi-all" style="margin:0">Put all of these in</label>
+          <select id="multi-all" style="width:auto"><option value="">Choose…</option>${multiSets.map((c) => html`<option value="${c}">${fullName(c)}</option>`)}</select></div>` : '')}
+      ${auto.length ? html`<p class="muted"><small>${plural(auto.reduce((n, r) => n + r.qty, 0), 'card')} had no set given and only one open set printed them, so they've gone to that set.</small></p>` : ''}
+      ${groups.length || rows.length ? html`<p class="muted"><b>${plural(ready.length, 'set')}</b>, ${plural(ready.reduce((n, g) => n + g.count, 0), 'card')} ready.${blockers ? html` <span class="form-error" style="display:inline">${plural(blockers, 'card')} still need${blockers === 1 ? 's' : ''} sorting out.</span>` : ''}</p>` : ''}`);
+    hydrate(out);
+    btn.disabled = !ready.length || blockers > 0;
+    btn.textContent = ready.length ? `Submit ${plural(ready.length, 'set')}` : 'Submit';
+    for (const c of $$('[data-set]', out)) c.onchange = () => { c.checked ? skipSet.delete(c.dataset.set) : skipSet.add(c.dataset.set); draw(); };
+    for (const sel of $$('[data-choose]', out)) sel.onchange = () => { if (sel.value) choices.set(sel.dataset.choose, sel.value); else choices.delete(sel.dataset.choose); recompute(); };
+    for (const c of $$('[data-skip]', out)) c.onchange = () => { c.checked ? choices.set(c.dataset.skip, 'skip') : choices.delete(c.dataset.skip); recompute(); };
+    const all = $('#multi-all');
+    if (all) all.onchange = () => { if (!all.value) return; for (const r of multi) if (r.options.includes(all.value)) choices.set(r.id, all.value); recompute(); };
+  };
+  let items = [], match = { sets_for: {}, names: {} };
+  const recompute = () => { rows = resolvePool(items, match, sets, choices); draw(); };
+  const check = async () => {
+    const mine = ++run;
+    items = parsePool(sources(), sets);
+    if (!items.length) { rows = []; out.innerHTML = ''; btn.disabled = true; return; }
+    btn.disabled = true;
+    const say = (t) => { if (mine === run) out.innerHTML = `<p class="muted">${esc(t)}</p>`; };
+    try {
+      const need = new Set(items.map((i) => i.stated).filter(Boolean));
+      if (items.some((i) => !i.stated)) for (const s of sets) if (s.released) need.add(s.code);
+      await ensureSetCards(sets, [...need], (i, n, s) => say(`Getting card lists from Scryfall, set ${i + 1} of ${n}: ${s.name}. This only happens the first time a set is used.`));
+      if (mine !== run) return;
+      say('Matching cards to sets…');
+      match = await api('POST', '/pool/match', { names: [...new Set(items.map((i) => i.name))] });
+      if (mine !== run) return;
+      recompute();
+    } catch (e) { if (mine === run) out.innerHTML = `<p class="form-error">${esc(e.message)}</p>`; }
   };
   $('#bulk-files').addEventListener('change', async (e) => {
-    files = await Promise.all([...e.target.files].map(async (f) => ({ name: f.name, text: await f.text() })));
-    render();
+    files = await Promise.all([...e.target.files].map(async (f) => ({ name: f.name, text: await f.text(), file: true })));
+    check();
   });
-  let t; $('#bulk-paste').addEventListener('input', () => { clearTimeout(t); t = setTimeout(render, 300); });
+  let t; $('#bulk-paste').addEventListener('input', () => { clearTimeout(t); t = setTimeout(check, 600); });
   onSubmit($('#bulk-form'), async (f) => {
-    const ready = plan.rows.filter((r) => !problem(r) && !skip.has(r.code));
+    const ready = groups.filter((g) => !skipSet.has(g.code));
     if (!ready.length) throw new Error('Nothing ready to submit');
-    if (plan.loose.length && !confirm(`${plural(plan.loose.reduce((n, l) => n + l.count, 0), 'card')} without a set will be left out. Submit the rest?`)) return;
-    const r = await api('POST', '/pool/bulk', { user_id: f.user_id || undefined, submissions: ready.map((x) => ({ set_code: x.code, raw_text: x.text })) });
+    const r = await api('POST', '/pool/bulk', { user_id: f.user_id || undefined,
+      submissions: ready.map((g) => ({ set_code: g.code, raw_text: g.rows.map((x) => `${x.qty} ${x.name}`).join('\n') })) });
     toast(`${plural(r.created.length, 'set')} submitted for verification`); route();
   });
 };
@@ -828,7 +956,8 @@ pages.poolView = async ({ id }) => {
   }
 };
 function checkSummary(c) {
-  return html`<p style="margin-top:.8rem">${c.not_found.length ? html`<b class="diff-rem">${plural(c.not_found.length, 'card')} not printed in ${c.set}:</b> ${c.not_found.join(', ')}` : html`<b class="diff-add">All ${c.unique} cards were printed in ${c.set}.</b>`}<br><small>Checked ${dateFmt(c.checked_at)}</small></p>`;
+  if (c.unchecked) return html`<p style="margin-top:.8rem"><b>Not checked automatically:</b> Scryfall has no card list for ${c.set}. Run the check or compare by eye.</p>`;
+  return html`<p style="margin-top:.8rem">${c.not_found.length ? html`<b class="diff-rem">${plural(c.not_found.length, 'card')} not printed in ${c.set}:</b> ${c.not_found.join(', ')}` : html`<b class="diff-add">All ${c.unique} cards were printed in ${c.set}.</b>`}<br><small>${c.source === 'submission' ? 'Checked automatically when submitted' : 'Checked'}, ${dateFmt(c.checked_at)}</small></p>`;
 }
 
 // ---------- games
@@ -1424,13 +1553,14 @@ const consoleTab = {
   },
 
   async seasons() {
-    const se = await api('GET', '/seasons');
-    const users = await api('GET', '/users');
+    const [se, users, rel] = await Promise.all([api('GET', '/seasons'), api('GET', '/users'), api('GET', '/releases')]);
+    const firstBlock = rel.blocks[0]?.name || '';
     const P = se.points;
     return {
       markup: html`<div class="grid two">
         <section>
           <p class="muted" style="margin-top:0">A season runs from one release to the next. Opening a new release in <a href="#/admin?tab=releases">Releases</a> ends the current season, crowns its leader and starts the next. Points reset. Ratings (ELO) carry over and keep pods level.</p>
+          ${se.seasons.length ? '' : empty('No seasons yet. Start the league when your first release is ready to play.')}
           <div class="stack">${se.seasons.map((x) => html`<form class="panel" data-season="${x.id}">
             <div class="head-row" style="margin-bottom:.6rem"><h3 style="margin:0">${x.name}</h3>${x.ends_on ? statusPill('finished', 'Finished') : statusPill('running', 'Current')}</div>
             <div class="fields">
@@ -1443,6 +1573,10 @@ const consoleTab = {
             <div data-season-table="${x.id}"></div><p class="form-error"></p></form>`)}</div>
         </section>
         <aside class="stack">
+          ${se.seasons.length ? '' : html`<form class="panel alert" id="start-league"><h3>Start the league</h3>
+            <p><small>Season 1 starts today. Points count from today; ratings use every confirmed game.</small></p>
+            <div class="field"><label for="sl-name">Name</label><input id="sl-name" name="name" value="Season 1${firstBlock ? ': ' + firstBlock : ''}"></div>
+            <p class="form-error"></p><button class="primary" type="submit">Start Season 1 today</button></form>`}
           <form class="panel" id="points-form"><h3>Points</h3>
             <div class="fields">
               <div class="field"><label for="pw">Win</label><input id="pw" type="number" min="0" max="10" name="points_win" value="${P.win}"></div>
@@ -1450,10 +1584,10 @@ const consoleTab = {
               <div class="field"><label for="pb">Bye</label><input id="pb" type="number" min="0" max="10" name="points_bye" value="${P.bye}"></div>
             </div><p class="form-error"></p><button class="small primary" type="submit">Save points</button>
             <p><small class="muted">Applies to season and Swiss standings, including past results.</small></p></form>
-          <form class="panel" id="new-season"><h3>Start a new season now</h3>
+          ${!se.seasons.length ? '' : html`<form class="panel" id="new-season"><h3>Start a new season now</h3>
             <p class="muted"><small>Normally automatic when a release opens. This ends ${se.current ? se.current.name : 'the current season'} today and crowns its leader, unless you've picked a champion.</small></p>
             <div class="field"><label for="ns-name">Name <span class="hint">— optional</span></label><input id="ns-name" name="name" placeholder="e.g. Season 3: Release 2"></div>
-            <p class="form-error"></p><button class="small danger" type="submit">End this season and start a new one</button></form>
+            <p class="form-error"></p><button class="small danger" type="submit">End this season and start a new one</button></form>`}
         </aside></div>`,
       wire() {
         for (const f of $$('form[data-season]')) onSubmit(f, async (x) => {
@@ -1466,7 +1600,11 @@ const consoleTab = {
             ${r.standings.map((st) => html`<tr><td>${st.rank}</td><td>${st.display_name}</td><td class="num"><b>${st.points}</b></td><td class="num">${st.wins}–${st.losses}–${st.draws}</td><td class="num">${st.byes}</td></tr>`)}</tbody></table>` : html`<p class="muted">No confirmed results in this season.</p>`);
         };
         onSubmit($('#points-form'), async (x) => { await api('PUT', '/cycles/settings', x); toast('Points saved'); route(); });
-        onSubmit($('#new-season'), async (x) => {
+        if ($('#start-league')) onSubmit($('#start-league'), async (x) => {
+          if (!confirm(`Start ${x.name || 'Season 1'} today?`)) return;
+          await api('POST', '/seasons', { name: x.name, league_block: firstBlock }); toast('The league has started'); route();
+        });
+        if ($('#new-season')) onSubmit($('#new-season'), async (x) => {
           if (!confirm(`End ${se.current ? se.current.name : 'the current season'} today and start a new season?`)) return;
           await api('POST', '/seasons', x); toast('New season started'); route();
         });
@@ -1478,7 +1616,19 @@ const consoleTab = {
     const r = await api('GET', '/releases');
     const nextUnassigned = r.unassigned.slice(0, 60);
     return {
-      markup: html`<p class="muted">Opening a release lets every player submit card pools for its sets${state.league ? '' : ''}. If Discord is connected, it's announced there too.</p>
+      markup: html`<p class="muted">Opening a release lets every player submit card pools for its sets. If Discord is connected, it's announced there too.</p>
+        <form class="panel section" id="plan-form"><h2 style="margin-top:0">Release dates</h2>
+          <p class="muted" style="margin-top:0"><small>Fill in every release's opening month from a start month and a gap. You can then change any single release below.</small></p>
+          <div class="fields">
+            <div class="field"><label for="pl-start">${r.blocks[0]?.name || 'First release'} opens</label><input id="pl-start" type="month" name="start" value="${r.blocks[0]?.league_release || ''}" required></div>
+            <div class="field"><label for="pl-gap">Then a new release every</label><select id="pl-gap" name="gap_pick">
+              ${[2, 3, 4, 6].map((n) => html`<option value="${n}" ${n === 3 ? 'selected' : ''}>${n} months</option>`)}<option value="other">Another gap…</option></select></div>
+            <div class="field" id="pl-other" hidden><label for="pl-n">Months between releases</label><input id="pl-n" type="number" min="1" max="24" name="gap_other" value="5"></div>
+          </div>
+          <p id="pl-preview" class="muted"></p>
+          <p class="form-error"></p>
+          <div class="row"><button class="primary" type="submit">Fill in the dates</button><button class="danger small" type="button" id="pl-clear">Clear all dates</button></div>
+        </form>
         <div class="stack">${r.blocks.map((b) => html`<form class="panel" data-release="${b.name}">
           <div class="head-row" style="margin-bottom:.6rem"><h3 style="margin:0">${b.name}</h3>
             ${b.open ? statusPill('verified', 'Open') : b.partly ? statusPill('pending', 'Partly open') : statusPill('finished', 'Not open yet')}</div>
@@ -1499,6 +1649,23 @@ const consoleTab = {
           <label style="display:flex;gap:.5rem;align-items:center;font-weight:400"><input type="checkbox" name="released"> Open it straight away</label>
           <p class="form-error"></p><button class="primary" type="submit">Create release</button></form>`,
       wire() {
+        const gapOf = () => $('#pl-gap').value === 'other' ? +$('#pl-n').value : +$('#pl-gap').value;
+        const preview = () => {
+          $('#pl-other').hidden = $('#pl-gap').value !== 'other';
+          const st = $('#pl-start').value, gap = gapOf();
+          if (!st || !(gap >= 1 && gap <= 24)) { $('#pl-preview').textContent = ''; return; }
+          const [y, m] = st.split('-').map(Number);
+          $('#pl-preview').innerHTML = String(html`<small>${r.blocks.map((b, i) => { const t = y * 12 + m - 1 + i * gap; return `${b.name}: ${monthFmt(`${Math.floor(t / 12)}-${String(t % 12 + 1).padStart(2, '0')}`)}`; }).join('; ')}</small>`);
+        };
+        for (const id of ['#pl-start', '#pl-gap', '#pl-n']) $(id).addEventListener('input', preview);
+        $('#pl-gap').addEventListener('change', preview); preview();
+        onSubmit($('#plan-form'), async (x) => {
+          await api('POST', '/releases/schedule', { start: x.start, gap: gapOf() }); toast('Release dates filled in'); route();
+        });
+        $('#pl-clear').onclick = async () => {
+          if (!confirm('Clear the opening month of every release?')) return;
+          await api('POST', '/releases/schedule', { clear: true }); toast('Release dates cleared'); route();
+        };
         for (const f of $$('form[data-release]')) {
           let act = 'save';
           for (const b of $$('[data-act]', f)) b.onclick = () => (act = b.dataset.act);
