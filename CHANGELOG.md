@@ -4,6 +4,11 @@ Each version is named after the next set in the league's progression order, star
 
 Versions are `major.minor.patch`: a new feature set bumps the middle number, a fix-only update bumps the last.
 
+## 0.6.1, Revised (3 Dec 2026)
+- Pool uploads only use sets that are open in the league. A set code for any other set (exports often tag the printing, like `(M11)`) is ignored, and the card is matched to the open sets that printed it. The preview says how many codes were ignored.
+- Card lists are only ever fetched from Scryfall for open sets, which fixes "Couldn't get the Magic 2011 card list from Scryfall".
+- If Scryfall is busy, fetching a set's list waits and retries instead of failing, and a newer edit of the list cancels an older check.
+
 ## 0.6.0, Revised (3 Dec 2026)
 - **Whole-pool upload:** paste everything at once, or pick several files. Each card's set comes from its set code, a set named on a line above it, the file name, or the open set that printed it. Cards printed in more than one open set can be moved before submitting.
 - **Checked on submission:** every card must have been printed in its set, using Scryfall's card list for that set (fetched once per set and kept). Basic lands are allowed in any set. Organisers see "Checked automatically when submitted" on each pool.

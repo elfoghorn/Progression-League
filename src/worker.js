@@ -468,7 +468,9 @@ async function loadSetPage(env, set) {
   const db = env.DB, page = (set.cards_page || 0) + 1;
   const url = `${scryfallBase(env)}/cards/search?q=${encodeURIComponent('e:' + set.code.toLowerCase())}&unique=cards&order=set&page=${page}`;
   const res = await fetch(url, { headers: SF_HEADERS }).catch(() => null);
-  need(res && (res.ok || res.status === 404), 502, `Couldn't get the ${set.name} card list from Scryfall. Try again in a minute.`);
+  need(res, 502, `Couldn't reach Scryfall for the ${set.name} card list. Try again in a minute.`);
+  need(res.status !== 429, 503, 'Scryfall asked us to slow down. Try again in a few seconds.');
+  need(res.ok || res.status === 404, 502, `Scryfall couldn't send the ${set.name} card list (error ${res.status}). Try again in a minute.`);
   if (res.status === 404) {   // no cards (or no more pages): finish with whatever we have
     await run(db, `UPDATE sets SET cards_page = ?, cards_loaded = (SELECT COUNT(*) FROM set_cards WHERE set_code = ?) WHERE code = ?`, page, set.code, set.code);
     return true;
@@ -489,9 +491,10 @@ async function loadSetPage(env, set) {
   return !data.has_more;
 }
 
-route('POST', '/api/sets/:code/cards', async ({ env, params }) => {
+route('POST', '/api/sets/:code/cards', async ({ env, user, params }) => {
   const set = await one(env.DB, 'SELECT * FROM sets WHERE code = ?', str(params.code, 10).toUpperCase());
   need(set, 404, 'Unknown set');
+  need(set.released || user.role === 'admin', 400, `${set.name} isn't open in the league`);
   const done = await loadSetPage(env, set);
   const now = await one(env.DB, 'SELECT cards_loaded, cards_page FROM sets WHERE code = ?', set.code);
   return json({ code: set.code, done, cards: now.cards_loaded, page: now.cards_page });

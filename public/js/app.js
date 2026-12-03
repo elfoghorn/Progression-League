@@ -669,37 +669,45 @@ function headingSet(line, sets) {
   const part = sets.filter((s) => squash(s.name).includes(q));
   return part.length === 1 ? part[0] : null;
 }
-// -> [{ id, key, name, qty, stated (set code or null), how: 'code' | 'heading' | 'file' | null }]
+// Only sets open in the league count. A set code for any other set (exports often tag the printing,
+// like "(M11)") is ignored, and the card is matched to the open sets that printed it instead.
+// -> { items: [{ id, key, name, qty, stated (open set code or null), how }], ignored: { code: count } }
 function parsePool(sources, sets) {
-  const known = new Set(sets.map((s) => s.code)), items = new Map();
+  const known = new Set(sets.map((s) => s.code)), isOpen = new Set(sets.filter((s) => s.released).map((s) => s.code));
+  const items = new Map(), ignored = {};
   for (const src of sources) {
-    let current = src.file ? setFromFilename(src.name, sets) : null, how = current ? 'file' : null;
+    const f = src.file ? setFromFilename(src.name, sets) : null;
+    let current = f && isOpen.has(f.code) ? f : null, how = current ? 'file' : null;
     for (const raw of src.text.replace(/\r/g, '').split('\n')) {
       const line = raw.trim();
       if (!line) continue;
       const h = headingSet(line, sets);
-      if (h) { current = h; how = 'heading'; continue; }
+      if (h) { current = isOpen.has(h.code) ? h : null; how = current ? 'heading' : null; continue; }
       const fixed = line.replace(/\s*\[([A-Za-z0-9]{2,6})\]\s*$/, (m, c) => known.has(c.toUpperCase()) ? ` (${c})` : m);
       const c = parseList(fixed).cards[0];
       if (!c) continue;
-      const own = c.set && known.has(c.set) ? c.set : null;
+      if (c.set && !isOpen.has(c.set)) ignored[c.set] = (ignored[c.set] || 0) + c.qty;
+      const own = c.set && isOpen.has(c.set) ? c.set : null;
       const stated = own || current?.code || null;
       const key = normName(c.name), id = key + '|' + (stated || '');
       const it = items.get(id) || { id, key, name: c.name, qty: 0, stated, how: own ? 'code' : stated ? how : null };
       it.qty += c.qty; items.set(id, it);
     }
   }
-  return [...items.values()];
+  return { items: [...items.values()], ignored };
 }
 // Fetch any missing set card lists from Scryfall, a page per call (only ever needed once per set)
-async function ensureSetCards(sets, codes, progress) {
-  const todo = sets.filter((s) => codes.includes(s.code) && s.cards_loaded == null);
+async function ensureSetCards(sets, codes, progress, stale = () => false) {
+  const todo = sets.filter((s) => codes.includes(s.code) && (s.released || isAdmin()) && s.cards_loaded == null);
   for (let i = 0; i < todo.length; i++) {
     progress?.(i, todo.length, todo[i]);
-    for (let n = 0; n < 30; n++) {
-      const r = await api('POST', `/sets/${todo[i].code}/cards`);
+    for (let n = 0, fails = 0; n < 30; n++) {
+      if (stale()) return;
+      let r;
+      try { r = await api('POST', `/sets/${todo[i].code}/cards`); }
+      catch (e) { if (++fails > 3) throw e; await sleep(1500 * fails); continue; }   // Scryfall busy: wait and retry
       if (r.done) { todo[i].cards_loaded = r.cards ?? 0; break; }
-      await sleep(120);
+      await sleep(150);
     }
   }
 }
@@ -850,6 +858,7 @@ pages.pool = async (_, q) => {
         'These have no set code or heading, and more than one open set printed them. They’ve been put with the rest of your list. Change any that came from another set.',
         multiSets.length ? html`<div class="row" style="margin-top:.4rem"><label for="multi-all" style="margin:0">Put all of these in</label>
           <select id="multi-all" style="width:auto"><option value="">Choose…</option>${multiSets.map((c) => html`<option value="${c}">${fullName(c)}</option>`)}</select></div>` : '')}
+      ${Object.keys(ignored).length ? html`<p class="muted"><small>${plural(Object.values(ignored).reduce((a, b) => a + b, 0), 'card')} had set codes for sets that aren't open in the league (${Object.keys(ignored).join(', ')}), probably the printing they were exported from. They've been matched to the open sets that printed them instead.</small></p>` : ''}
       ${auto.length ? html`<p class="muted"><small>${plural(auto.reduce((n, r) => n + r.qty, 0), 'card')} had no set given and only one open set printed them, so they've gone to that set.</small></p>` : ''}
       ${groups.length || rows.length ? html`<p class="muted"><b>${plural(ready.length, 'set')}</b>, ${plural(ready.reduce((n, g) => n + g.count, 0), 'card')} ready.${blockers ? html` <span class="form-error" style="display:inline">${plural(blockers, 'card')} still need${blockers === 1 ? 's' : ''} sorting out.</span>` : ''}</p>` : ''}`);
     hydrate(out);
@@ -861,18 +870,18 @@ pages.pool = async (_, q) => {
     const all = $('#multi-all');
     if (all) all.onchange = () => { if (!all.value) return; for (const r of multi) if (r.options.includes(all.value)) choices.set(r.id, all.value); recompute(); };
   };
-  let items = [], match = { sets_for: {}, names: {} };
+  let items = [], ignored = {}, match = { sets_for: {}, names: {} };
   const recompute = () => { rows = resolvePool(items, match, sets, choices); draw(); };
   const check = async () => {
     const mine = ++run;
-    items = parsePool(sources(), sets);
+    ({ items, ignored } = parsePool(sources(), sets));
     if (!items.length) { rows = []; out.innerHTML = ''; btn.disabled = true; return; }
     btn.disabled = true;
     const say = (t) => { if (mine === run) out.innerHTML = `<p class="muted">${esc(t)}</p>`; };
     try {
       const need = new Set(items.map((i) => i.stated).filter(Boolean));
       if (items.some((i) => !i.stated)) for (const s of sets) if (s.released) need.add(s.code);
-      await ensureSetCards(sets, [...need], (i, n, s) => say(`Getting card lists from Scryfall, set ${i + 1} of ${n}: ${s.name}. This only happens the first time a set is used.`));
+      await ensureSetCards(sets, [...need], (i, n, s) => say(`Getting card lists from Scryfall, set ${i + 1} of ${n}: ${s.name}. This only happens the first time a set is used.`), () => mine !== run);
       if (mine !== run) return;
       say('Matching cards to sets…');
       match = await api('POST', '/pool/match', { names: [...new Set(items.map((i) => i.name))] });

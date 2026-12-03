@@ -14,6 +14,9 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
         code = q.get('q', [''])[0].replace('e:', ''); page = int(q.get('page', ['1'])[0])
+        if code == 'm11':   # a set that isn't open: the app must never ask for it
+            with open('/tmp/scryfall_hits.log', 'a') as f: f.write('m11 1\n')
+            self.send_response(500); self.end_headers(); return
         cards = SETS.get(code, [])
         chunk = cards[(page - 1) * PAGE: page * PAGE]
         with open('/tmp/scryfall_hits.log', 'a') as f: f.write(f'{code} {page}\n')
