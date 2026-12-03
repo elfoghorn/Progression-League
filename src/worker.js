@@ -632,6 +632,21 @@ route('DELETE', '/api/pool/:id', async ({ env, user, params }) => {
   return json({ ok: true });
 });
 
+route('POST', '/api/pool/review-many', async ({ env, user, body }) => {
+  const db = env.DB;
+  need(['verified', 'rejected', 'pending'].includes(body.status), 400, 'Bad status');
+  const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(intOrNull).filter(Boolean))].slice(0, 300);
+  need(ids.length, 400, 'Tick at least one pool');
+  const list = JSON.stringify(ids);
+  await db.batch([
+    stmt(db, `UPDATE pool_submissions SET status = ?, admin_note = ?, reviewed_by = ?, reviewed_at = datetime('now') WHERE id IN (SELECT value FROM json_each(?))`,
+      body.status, str(body.admin_note, 1000), user.id, list),
+    stmt(db, `UPDATE users SET pool_epoch = pool_epoch + 1 WHERE id IN (SELECT user_id FROM pool_submissions WHERE id IN (SELECT value FROM json_each(?)))`, list),
+  ]);
+  await audit(db, user.id, 'pool_review_many', `${ids.length} submissions → ${body.status}: #${ids.join(', #')}`.slice(0, 500));
+  return json({ ok: true, count: ids.length });
+}, { admin: true });
+
 route('POST', '/api/pool/:id/review', async ({ env, user, params, body }) => {
   need(['pending', 'verified', 'rejected'].includes(body.status), 400, 'Bad status');
   await run(env.DB, `UPDATE pool_submissions SET status = ?, admin_note = ?, check_json = COALESCE(?, check_json), reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?`,
@@ -1406,10 +1421,11 @@ route('DELETE', '/api/bans/:id', async ({ env, user, params }) => {
 
 // ---- card data proxy (Scryfall), slimmed down and cached at the edge for a week
 const slimFace = (f) => f && ({ name: f.name, type_line: f.type_line, image_uris: f.image_uris && { normal: f.image_uris.normal, art_crop: f.image_uris.art_crop } });
-route('POST', '/api/cards', async ({ body, ctx }) => {
+route('POST', '/api/cards', async ({ env, body, ctx }) => {
   const ids = Array.isArray(body.identifiers) ? body.identifiers.slice(0, 75).map((i) => {
+    if (i.collector_number && i.set) return { set: str(i.set, 8).toLowerCase(), collector_number: str(i.collector_number, 12) };
     const o = { name: str(i.name, 150) }; if (i.set) o.set = str(i.set, 8).toLowerCase(); return o;
-  }).filter((i) => i.name) : [];
+  }).filter((i) => i.name || i.collector_number) : [];
   need(ids.length, 400, 'No cards asked for');
   const key = JSON.stringify(ids);
   const digest = b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))).replace(/[+/=]/g, '_');
@@ -1417,7 +1433,7 @@ route('POST', '/api/cards', async ({ body, ctx }) => {
   const cache = caches.default;
   const hit = await cache.match(cacheReq);
   if (hit) return new Response(hit.body, hit);
-  const res = await fetch('https://api.scryfall.com/cards/collection', {
+  const res = await fetch(`${scryfallBase(env)}/cards/collection`, {
     method: 'POST', body: JSON.stringify({ identifiers: ids }),
     headers: { 'content-type': 'application/json', accept: 'application/json', 'user-agent': 'ProgressionLeague/1.0 (Cloudflare Worker)' },
   }).catch(() => null);
@@ -1425,7 +1441,7 @@ route('POST', '/api/cards', async ({ body, ctx }) => {
   need(res.ok, 502, 'Scryfall is not answering right now — try again in a minute');
   const data = await res.json();
   const out = {
-    data: (data.data || []).map((c) => ({ name: c.name, set: c.set, type_line: c.type_line, color_identity: c.color_identity, scryfall_uri: c.scryfall_uri,
+    data: (data.data || []).map((c) => ({ name: c.name, set: c.set, collector_number: c.collector_number, type_line: c.type_line, color_identity: c.color_identity, scryfall_uri: c.scryfall_uri,
       image_uris: slimFace(c)?.image_uris, card_faces: c.card_faces?.map(slimFace) })),
     not_found: data.not_found || [],
   };
@@ -1552,7 +1568,7 @@ route('GET', '/api/admin/console', async ({ env }) => {
   const db = env.DB;
   const openPodWhere = `FROM pods p JOIN rounds r ON r.id = p.round_id JOIN events e ON e.id = r.event_id WHERE p.game_id IS NULL AND e.status != 'finished'`;
   const [pools, attention, pods, seats, counts] = await Promise.all([
-    all(db, `SELECT p.id, p.user_id, u.display_name, p.set_code, s.name AS set_name, s.boosters, p.card_count, p.created_at,
+    all(db, `SELECT p.id, p.user_id, u.display_name, p.set_code, s.name AS set_name, s.boosters, p.card_count, p.created_at, p.check_json,
         (SELECT COUNT(*) FROM pool_submissions x WHERE x.user_id = p.user_id AND x.set_code = p.set_code AND x.id != p.id AND x.status != 'rejected') AS others_for_set
       FROM pool_submissions p JOIN users u ON u.id = p.user_id JOIN sets s ON s.code = p.set_code WHERE p.status = 'pending' ORDER BY p.created_at LIMIT 100`),
     gamesList(db, `WHERE g.status IN ('pending','disputed')`, [], 60),
@@ -1566,6 +1582,7 @@ route('GET', '/api/admin/console', async ({ env }) => {
   // Current decks with cards outside the owner's verified pool, or banned cards
   const current = await decksList(db, `WHERE d.status = 'current'`, [], 300);
   const flagged = current.filter(d => d.flags && !d.flags.legal);
+  for (const p of pools) { const c = p.check_json ? JSON.parse(p.check_json) : null; p.check = c && { passed: !c.unchecked && !c.not_found?.length, unchecked: !!c.unchecked, not_found: c.not_found?.length || 0 }; delete p.check_json; }
   return json({ pools, games: attention, pods, counts, flagged, unchecked: current.filter(d => !d.flags).length });
 }, { admin: true });
 

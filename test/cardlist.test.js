@@ -25,3 +25,10 @@ test('no suggestion for something unrelated', () => {
   assert.deepEqual(suggestNames('Made Up Card', NAMES), []);
   assert.deepEqual(suggestNames('Black Lotus', NAMES), []);
 });
+
+import { parseList } from '../public/js/cardlist.js';
+test('reads set codes with any collector number, in any case', () => {
+  const c = parseList("3 Gaea's Touch (drk) 77†\n5 Stone-Throwing Devils (arn) 33†\n1 Sol Ring (LEA) 274\n1 Island (LEA)\n2 Juzám Djinn").cards;
+  assert.deepEqual(c.map((x) => [x.qty, x.name, x.set, x.number]), [
+    [3, "Gaea's Touch", 'DRK', '77†'], [5, 'Stone-Throwing Devils', 'ARN', '33†'], [1, 'Sol Ring', 'LEA', '274'], [1, 'Island', 'LEA', null], [2, 'Juzám Djinn', null, null]]);
+});

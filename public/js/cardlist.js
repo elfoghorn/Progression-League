@@ -25,10 +25,10 @@ function cleanName(rest) {
     .replace(/\s*\[[^\]]*\]\s*/g, ' ')          // Archidekt [Category] tags
     .replace(/\s*\*[A-Z]+\*\s*/g, ' ')          // *F* foil / *E* etched markers
     .trim();
-  let set = null;
-  const m = s.match(/^(.*?)\s+\(([A-Za-z0-9]{2,6})\)(?:\s+[A-Za-z0-9★\-]+)?\s*$/);
-  if (m) { s = m[1]; set = m[2].toUpperCase(); }
-  return { name: s.trim(), set };
+  let set = null, number = null;
+  const m = s.match(/^(.*?)\s+\(([A-Za-z0-9]{2,6})\)(?:\s+(\S+))?\s*$/);
+  if (m) { s = m[1]; set = m[2].toUpperCase(); number = m[3] || null; }
+  return { name: s.trim(), set, number };
 }
 
 /**
@@ -59,9 +59,9 @@ export function parseList(text) {
     const m = line.match(LINE_RE);
     if (m) { qty = parseInt(m[1], 10); rest = m[2]; }
     const tagged = /\[[^\]]*\bcommander\b[^\]]*\]/i.test(rest); // Archidekt "[Commander{top}]" category
-    const { name, set } = cleanName(rest);
+    const { name, set, number } = cleanName(rest);
     if (!name) continue;
-    cards.push({ qty, name, set, section: tagged ? 'commander' : section });
+    cards.push({ qty, name, set, number, section: tagged ? 'commander' : section });
   }
   return { cards };
 }

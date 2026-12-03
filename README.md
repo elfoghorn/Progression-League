@@ -13,7 +13,7 @@ The look is the "Binder": a collector's binder with divider tabs for each sectio
   - **Copy for Playgroup** puts a plain list on the clipboard to paste into Playgroup Live's deck import.
 - **Card pool submissions:** players paste their **whole pool** at once (or pick several files), or upload one set at a time. Organisers review each set's pool as card images.
   - Each card's set comes from its set code (`(ARN)` or `[ARN]`), a set named on its own line above it (`Alpha`, `# Arabian Nights`), the file name, or else the open set that printed it. Cards printed in more than one open set go with the rest of the list and can be moved before submitting.
-  - Cards that aren't in any open set get "Did you mean" spelling suggestions from the open sets' card lists, fixable in one click.
+  - Cards that aren't in any open set get "Did you mean" suggestions, fixable in one click: first the card at that line's set code and collector number on Scryfall (if given), then the closest names in the open sets.
   - **Checked on submission:** every card must have been printed in its set, against Scryfall's card list for that set. Lists are fetched once per set and kept in the database (`set_cards`). Basic lands are allowed in any set. A set Scryfall has no list for is saved and marked for the organisers to check.
   - **Check against Scryfall** confirms every card was actually printed in that set.
   - Organisers then verify or reject it with a note. Duplicate submissions for the same set get flagged.
@@ -39,7 +39,7 @@ The look is the "Binder": a collector's binder with divider tabs for each sectio
   - The overview shows who's on ban duty (lowest win rate) and who chooses the next unban (highest).
 - **Sets:** all 207 sets from the progression spreadsheet, with booster counts and the league blocks (Starter, Release 1–3). Organisers tick a set as *open* to let players submit pools for it.
 - **Organiser console** (the *Console* tab, organisers only):
-  - **To do:** declare winners for pods with no result (they count straight away), confirm pending or disputed results, and verify card pools.
+  - **To do:** declare winners for pods with no result (they count straight away), confirm pending or disputed results, and verify card pools, one at a time or ticked in bulk (with a shortcut to tick every pool whose cards all passed the automatic check).
   - **Pods & games:** weekly pod settings, preview/make/remake pods, and log games.
   - **Events:** create events, declare a champion (posted to Discord) and finish events.
   - **Releases:** open or close a whole release block in one click (announced on Discord), change opening months, and create new releases from the next sets.

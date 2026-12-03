@@ -692,7 +692,8 @@ function parsePool(sources, sets, renames = new Map()) {
       const own = c.set && isOpen.has(c.set) ? c.set : null;
       const stated = own || current?.code || null;
       const key = normName(c.name), id = key + '|' + (stated || '');
-      const it = items.get(id) || { id, key, name: c.name, typed: c.typed, qty: 0, stated, how: own ? 'code' : stated ? how : null };
+      const it = items.get(id) || { id, key, name: c.name, typed: c.typed, qty: 0, stated, how: own ? 'code' : stated ? how : null,
+        print: c.set && c.number ? { set: c.set, number: c.number } : null };   // the exact printing, for looking it up if the name is wrong
       it.qty += c.qty; items.set(id, it);
     }
   }
@@ -825,7 +826,7 @@ pages.pool = async (_, q) => {
       ${r.options.map((c) => html`<option value="${c}" ${r.assigned === c ? 'selected' : ''}>${fullName(c)}</option>`)}
       <option value="skip" ${r.skipped ? 'selected' : ''}>Leave it out</option></select>`;
   const cardRow = (r, note) => html`<li style="margin:.25rem 0">${r.qty} <span class="cardname" data-card="${r.name}">${r.name}</span> ${note}
-    ${r.suggest?.length ? html`<br><small class="muted">Did you mean</small> ${r.suggest.map((n) => html`<button type="button" class="small" data-rename="${r.key}" data-to="${n}">${n}</button> `)}` : ''}</li>`;
+    ${r.suggest?.length ? html`<br><small class="muted">Did you mean</small> ${r.suggest.map((n, i) => html`<button type="button" class="small" data-rename="${r.key}" data-to="${n}">${n}</button>${i === 0 && r.print && byPrint.get(`${r.print.set}|${r.print.number}`) === n ? html` <small class="muted">(${r.print.set} #${r.print.number} on Scryfall)</small>` : ''} `)}` : ''}</li>`;
   const list = (title, open, items, hint, extra = '') => items.length ? html`<details class="panel" style="margin-bottom:.8rem" ${open ? 'open' : ''}>
       <summary><b>${title}</b></summary>${hint ? html`<p class="muted" style="margin:.5rem 0"><small>${hint}</small></p>` : ''}${extra}
       <ul style="list-style:none;padding:0;margin:.5rem 0 0">${items}</ul></details>` : '';
@@ -883,10 +884,16 @@ pages.pool = async (_, q) => {
     if (all) all.onchange = () => { if (!all.value) return; for (const r of multi) if (r.options.includes(all.value)) choices.set(r.id, all.value); recompute(); };
   };
   let items = [], ignored = {}, match = { sets_for: {}, names: {} }, allNames = null;
+  const byPrint = new Map();   // "SET|number" -> the card's real name, from Scryfall
   const renames = new Map();   // misspelt name key -> the real name the player picked
   const recompute = () => {
     rows = resolvePool(items, match, sets, choices);
-    for (const r of rows) if (!r.basic && !r.printed.length && allNames) r.suggest = suggestNames(r.name, allNames, 3);
+    for (const r of rows) if (!r.basic && !r.printed.length) {
+      // The card at that set and collector number comes first, then the closest names in the open sets
+      const exact = r.print && byPrint.get(`${r.print.set}|${r.print.number}`);
+      const near = allNames ? suggestNames(r.name, allNames, 3) : [];
+      r.suggest = [...new Set([exact, ...near].filter((n) => n && normName(n) !== r.key))].slice(0, 3);
+    }
     draw();
   };
   const check = async () => {
@@ -904,7 +911,14 @@ pages.pool = async (_, q) => {
       match = await api('POST', '/pool/match', { names: [...new Set(items.map((i) => i.name))] });
       if (mine !== run) return;
       // Card names from the open sets, for spelling suggestions (only needed when something wasn't found)
-      if (!allNames && items.some((i) => !BASICS.has(i.key) && !match.sets_for[i.key])) allNames = (await api('GET', '/sets/names')).map(([n]) => n);
+      const lost = items.filter((i) => !BASICS.has(i.key) && !match.sets_for[i.key]);
+      if (!allNames && lost.length) allNames = (await api('GET', '/sets/names')).map(([n]) => n);
+      const ask = [...new Map(lost.filter((i) => i.print && !byPrint.has(`${i.print.set}|${i.print.number}`)).map((i) => [`${i.print.set}|${i.print.number}`, i.print])).values()];
+      for (let k = 0; k < ask.length; k += 75) {
+        const res = await scryfallCollection(ask.slice(k, k + 75).map((x) => ({ set: x.set, collector_number: x.number }))).catch(() => null);
+        for (const c of res?.data || []) byPrint.set(`${c.set.toUpperCase()}|${c.collector_number}`, c.name);
+        for (const x of ask.slice(k, k + 75)) if (!byPrint.has(`${x.set}|${x.number}`)) byPrint.set(`${x.set}|${x.number}`, null);
+      }
       if (mine !== run) return;
       recompute();
     } catch (e) { if (mine === run) out.innerHTML = `<p class="form-error">${esc(e.message)}</p>`; }
@@ -1502,10 +1516,49 @@ const consoleTab = {
           ${con.unchecked ? html`<p><small class="muted">${plural(con.unchecked, 'deck')} still being checked. Reload in a moment.</small></p>` : ''}</section>
 
         <section class="section"><h2>Pools to verify (${con.pools.length})</h2>
-          ${con.pools.length ? html`<div class="panel table-wrap"><table><tbody>${con.pools.map((p) => html`<tr>
+          ${con.pools.length ? html`<form id="pool-many">
+            <div class="row" style="margin-bottom:.6rem">
+              <button type="button" class="small" id="pick-passed">Tick the ${plural(con.pools.filter((p) => p.check?.passed).length, 'pool')} that passed the card check</button>
+              <button type="button" class="small" id="pick-none">Untick all</button>
+            </div>
+            <div class="panel table-wrap"><table>
+            <thead><tr><th><input type="checkbox" id="pick-all" aria-label="Tick every pool"></th><th>Player</th><th>Set</th><th>Card check</th><th>Submitted</th><th></th></tr></thead>
+            <tbody>${con.pools.map((p) => html`<tr>
+            <td><input type="checkbox" name="pool" value="${p.id}" aria-label="${p.display_name}, ${p.set_name}"></td>
             <td>${p.display_name}</td><td><b>${p.set_name}</b><br><small>${plural(p.card_count, 'card')}, ${p.boosters} boosters</small>${p.others_for_set ? html`<br><small class="form-error">Already has ${plural(p.others_for_set, 'submission')} for this set</small>` : ''}</td>
-            <td>${dateFmt(p.created_at)}</td><td><a class="btn small primary" href="#/pool/${p.id}">Review</a></td></tr>`)}</tbody></table></div>` : empty('All caught up.')}</section>`,
+            <td>${!p.check ? html`<span class="pill">Not checked</span>` : p.check.passed ? html`<span class="pill verified">All cards in ${p.set_code}</span>` : p.check.unchecked ? html`<span class="pill pending">No Scryfall list, check by eye</span>` : html`<span class="pill rejected">${plural(p.check.not_found, 'card')} not in ${p.set_code}</span>`}</td>
+            <td>${dateFmt(p.created_at)}</td><td><a class="btn small" href="#/pool/${p.id}">Review</a></td></tr>`)}</tbody></table></div>
+            <div class="row" style="margin-top:.8rem">
+              <input name="admin_note" placeholder="Note to players (optional)" aria-label="Note to players" style="flex:1;min-width:200px">
+              <button class="primary" type="submit" data-many="verified" id="verify-many" disabled>Verify ticked</button>
+              <button class="danger" type="submit" data-many="rejected" id="reject-many" disabled>Reject ticked</button>
+            </div><p class="form-error"></p></form>` : empty('All caught up.')}</section>`,
       wire() {
+        const many = $('#pool-many');
+        if (many) {
+          const boxes = $$('input[name=pool]', many);
+          const sync = () => {
+            const n = boxes.filter((b) => b.checked).length;
+            $('#verify-many').disabled = $('#reject-many').disabled = !n;
+            $('#verify-many').textContent = n ? `Verify ${plural(n, 'pool')}` : 'Verify ticked';
+            $('#reject-many').textContent = n ? `Reject ${plural(n, 'pool')}` : 'Reject ticked';
+            $('#pick-all').checked = n === boxes.length;
+          };
+          for (const b of boxes) b.onchange = sync;
+          $('#pick-all').onchange = (e) => { for (const b of boxes) b.checked = e.target.checked; sync(); };
+          const passed = new Set(con.pools.filter((p) => p.check?.passed).map((p) => String(p.id)));
+          $('#pick-passed').onclick = () => { for (const b of boxes) b.checked = passed.has(b.value); sync(); };
+          $('#pick-none').onclick = () => { for (const b of boxes) b.checked = false; sync(); };
+          let status = 'verified';
+          for (const b of $$('[data-many]', many)) b.onclick = () => (status = b.dataset.many);
+          onSubmit(many, async (x) => {
+            const ids = boxes.filter((b) => b.checked).map((b) => +b.value);
+            if (!ids.length) throw new Error('Tick at least one pool');
+            if (status === 'rejected' && !confirm(`Reject ${plural(ids.length, 'pool')}?`)) return;
+            await api('POST', '/pool/review-many', { ids, status, admin_note: x.admin_note });
+            toast(`${plural(ids.length, 'pool')} ${status}`); route();
+          });
+        }
         for (const f of $$('form[data-declare-pod]')) onSubmit(f, async (x) => {
           if (!x.winner_id) throw new Error('Choose the winner first');
           await api('POST', `/pods/${f.dataset.declarePod}/result`, { winner_id: x.winner_id === 'none' ? null : x.winner_id });

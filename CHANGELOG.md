@@ -4,6 +4,11 @@ Each version is named after the next set in the league's progression order, star
 
 Versions are `major.minor.patch`: a new feature set bumps the middle number, a fix-only update bumps the last.
 
+## 0.7.0, Legends (3 Dec 2026)
+- **Verify pools in bulk:** Console → To do lists every pending pool with its automatic card check. Tick pools one by one, all at once, or with *Tick the pools that passed the card check*, then *Verify* or *Reject* them together with an optional note.
+- **Set codes with any collector number** are read properly, including variant marks like `3 Gaea's Touch (drk) 77†`. Before, these lines weren't read as cards at all.
+- **Suggestions use the printing:** when a card's name isn't found but its line has a set code and collector number, the app looks up that exact printing on Scryfall and offers its name first, e.g. "Lightning Bolt (LEA #161 on Scryfall)".
+
 ## 0.6.2, Revised (3 Dec 2026)
 - **Spelling suggestions:** a card that isn't in any open set gets up to three "Did you mean" suggestions from the open sets' card lists (typos, swapped letters, missing apostrophes or accents, names cut short). One click fixes it, *Use the first suggestion for all* fixes every one, and each fix can be undone.
 - The one-set upload's error message suggests the right spelling too, e.g. "Lightning Blot (did you mean Lightning Bolt?)".
