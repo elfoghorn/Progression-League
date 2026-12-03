@@ -1,0 +1,27 @@
+name: Test
+
+# Cloudflare Workers Builds deploys the site on every push to main.
+# This workflow only checks the code, so a broken change shows up as a red cross on GitHub.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Pod-making unit tests
+        run: npm test
+      - name: Check the site builds
+        run: npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/dist"

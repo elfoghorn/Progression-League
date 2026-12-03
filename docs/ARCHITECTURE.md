@@ -68,7 +68,7 @@ graph TD
     Worker -- "new pods posted" --> Discord
 ```
 
-One deployable unit: static assets and the Worker ship together with `wrangler deploy`. The Worker only runs for `/api/*` (`run_worker_first`). Everything else is served straight from the asset store, which is free and unmetered.
+One deployable unit: static assets and the Worker ship together with `wrangler deploy`, run by Cloudflare Workers Builds on every push to `main`, with migrations applied first. GitHub Actions runs the tests (ADR-010). The Worker only runs for `/api/*` (`run_worker_first`). Everything else is served straight from the asset store, which is free and unmetered.
 
 ### Components
 
@@ -178,3 +178,4 @@ sequenceDiagram
 | [007](adr/007-four-player-pod-sizing.md) | Four-player pods first; organiser picks pods of 3 or byes for the remainder |
 | [008](adr/008-pairing-optimiser.md) | Recency-weighted repeat-opponent minimisation with bounded local search |
 | [009](adr/009-playgroup-links.md) | Playgroup Live integration by shared lobby links |
+| [010](adr/010-github-actions-deploy.md) | Deploy from GitHub Actions (superseded by Workers Builds; Actions now runs tests) |
