@@ -4,8 +4,6 @@ This is a web app for running a Commander progression league. It runs on Cloudfl
 
 ## What it does
 
-The look is the "Binder": a collector's binder with divider tabs for each section. Players appear as sleeved cards showing their commander's art, framed in its colour identity.
-
 - **Profiles:** each player has their win/loss record, current decks, previous (retired) decks, their card pool by set and their game history. Profile pictures are the art of any card the player picks.
 - **Decks:** upload a .txt from Moxfield, Archidekt or Draftmancer, or paste the list. Every upload is kept as a version, with a list of changes from the version before.
   - Decks show as card images grouped by type, or as a plain list.
@@ -17,13 +15,7 @@ The look is the "Binder": a collector's binder with divider tabs for each sectio
 - **Games:** anyone in a game can log it (date, length, platform, table link, each player's deck, winner).
   - A result counts once a second player in the game confirms it. Anyone can dispute a result, which sends it to the organisers.
   - Results logged by organisers count straight away.
-- **Weekly or fortnightly pods:** a four-player free-for-all draw for everyone who's playing that cycle.
-  - On the first morning of each cycle, a scheduled job makes the pods and posts them to Discord if you've connected a webhook.
-  - Players can mark **Sit this one out** for any upcoming cycle, or leave the weekly pods from their profile.
-  - Pairing avoids recent opponents. Turn order is random. You can also spread the top win rates across pods.
-  - When numbers don't divide by four, organisers choose between pods of 3 (everyone plays) and 4-player pods only, where the extras sit out in turn.
-  - Organisers can preview a draw, make pods early, or remake them until the first result is in.
-- **One-off events:** organisers create an event, players join with a deck, and the app splits them into pods. Seeding options:
+- **Pods and events:** organisers create an event, players join with a deck, and the app splits them into pods of 3–4. Seeding options:
   - random, avoiding people who've already played each other
   - balanced, spreading the top win rates across pods
   - Swiss, by wins in the event
@@ -51,26 +43,9 @@ npm run db:migrate
 # 3. Set the code players need to sign up (keeps randoms out)
 npx wrangler secret put LEAGUE_CODE
 
-# 4. Optional: post each cycle's pods to a Discord channel
-#    (Discord channel → Edit channel → Integrations → Webhooks → New webhook → Copy URL)
-npx wrangler secret put DISCORD_WEBHOOK_URL
-
-# 5. Deploy
+# 4. Deploy
 npm run deploy
 ```
-
-After the first deploy, put your site address in `SITE_URL` in `wrangler.toml` so Discord posts link to it, then deploy again.
-
-Then open **Pods** as an organiser to set the cycle length (weekly or fortnightly) and the first start date. The default is weekly from Monday 7 December 2026.
-
-### Updating an existing deployment
-
-```bash
-npm run db:migrate   # applies any new migrations, e.g. 0003_cycles_security.sql
-npm run deploy
-```
-
-Migration 0003 signs everyone out once, because session tokens are now stored hashed.
 
 Wrangler prints your site address (`https://progression-league.<you>.workers.dev`). Open it and create your account first: **the first account becomes the organiser**. Then share the link and league code in Discord. You can make other players organisers from the Organiser page.
 
@@ -83,10 +58,6 @@ To use your own domain, go to Cloudflare dashboard → Workers & Pages → progr
 | `LEAGUE_NAME` | Name shown in the header |
 | `MIN_GAMES_FOR_RANK` | Confirmed games a player needs before they appear on the win-rate table (default 3) |
 | `PRIVATE` | `"true"` hides everything from anyone not logged in. Default `"false"`, so profiles and decks can be shared by link |
-| `SITE_URL` | Your site's address, used for the link in Discord posts |
-| `PBKDF2_ITERATIONS` | Password hashing cost (default 100000). If logins fail with "exceeded CPU" on the free plan, lower it; existing passwords keep working |
-
-The daily job runs at 07:00 UTC (`[triggers]` in `wrangler.toml`): 7am in winter, 8am in summer, UK time. Cycle settings live in the app, on the Pods page.
 
 ## Running it locally
 
@@ -95,10 +66,6 @@ npm install
 echo 'LEAGUE_CODE=test' > .dev.vars
 npm run db:migrate:local
 npm run dev        # http://localhost:8787
-npm test           # pod-making unit tests (sizing, byes rotation, mixing, CPU budget)
-
-# run the daily job by hand while `npm run dev` is running
-curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=0+7+*+*+*"
 ```
 
 ## Updating the set list
@@ -113,21 +80,15 @@ The league blocks are set in `BLOCKS` at the top of that script. On a live site,
 
 ## How it's built
 
-The design is written up in `docs/ARCHITECTURE.md`: requirements, diagrams, data model, security model and failure modes. Each decision has an ADR in `docs/adr/`, and the pod-cycle feature spec is in `specs/pod_cycles_design.md`.
-
 ```
-src/worker.js          API (auth, decks, pools, games, events, pod cycles, bans, Scryfall proxy) + daily job
-src/pods.js            Pod sizing and pairing (pure functions, unit-tested in test/)
+src/worker.js          API (auth, decks, pools, games, events/pods, bans, Scryfall proxy)
 public/js/app.js       The site (plain JavaScript, no build step)
 public/js/cardlist.js  Decklist parser shared by the site and the API
 public/css/app.css     Styles
 migrations/            Database tables and seed data
 ```
 
-- Passwords are hashed with PBKDF2. Sessions are HttpOnly cookies, and only a hash of each session token is stored.
-- Failed logins are rate limited (8 per username and 30 per IP every 15 minutes).
-- Organiser actions are written to an audit log, shown on the Organiser page.
-- `public/_headers` sets a strict Content Security Policy.
+- Passwords are hashed with PBKDF2 and sessions are HttpOnly cookies.
 - Card lookups go through the Worker (`/api/cards`), which caches Scryfall answers for a week, so nobody hammers Scryfall's rate limit.
 - Card names are matched case- and accent-insensitively. Split and double-faced cards match on their front face.
 - Basic lands are always allowed and never count against the pool.

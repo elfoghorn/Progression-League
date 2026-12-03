@@ -6,8 +6,7 @@
     "dev": "wrangler dev",
     "db:migrate:local": "wrangler d1 migrations apply progression-league --local",
     "db:migrate": "wrangler d1 migrations apply progression-league --remote",
-    "deploy": "wrangler deploy",
-    "test": "node --test test/pods.test.js"
+    "deploy": "wrangler deploy"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

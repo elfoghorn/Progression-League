@@ -109,14 +109,11 @@ async function flushQueue() {
   }
   flushing = null;
 }
-// Card-frame colour from a commander's colour identity (mono colour, gold for multicolour, grey for colourless)
-const FRAME = { W: '#efe3b4', U: '#a9c4ec', B: '#b8b3bc', R: '#e3a77e', G: '#a7d1b8' };
-const frameOf = (c) => { const ci = c?.color_identity || []; return !c ? '#cfd3da' : ci.length === 0 ? '#cfd3da' : ci.length === 1 ? FRAME[ci[0]] : '#e4c46a'; };
 const imgOf = (c, size = 'normal') => c ? (c.image_uris?.[size] || c.card_faces?.[0]?.image_uris?.[size] || '') : '';
 const typeOf = (c) => (c?.type_line || c?.card_faces?.[0]?.type_line || '').split(' // ')[0];
 function initialAvatar(name) {
   const ch = esc((name || '?').trim()[0]?.toUpperCase() || '?');
-  return 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#15171c"/><text x="20" y="27" font-family="Archivo, Arial, sans-serif" font-weight="800" font-size="18" fill="#ffffff" text-anchor="middle">${ch}</text></svg>`);
+  return 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#283658"/><text x="20" y="27" font-family="Georgia" font-size="19" fill="#e0c47c" text-anchor="middle">${ch}</text></svg>`);
 }
 const avatar = (u, cls = '') => html`<img class="avatar ${cls}" alt="" src="${initialAvatar(u.display_name)}" ${u.avatar_card ? raw(`data-art="${esc(u.avatar_card)}"`) : ''}>`;
 const who = (u, cls = 'sm') => html`<a class="who" href="#/player/${u.user_id ?? u.id}">${avatar(u, cls)}<span>${u.display_name}</span></a>`;
@@ -129,10 +126,6 @@ function hydrate(root = main) {
       const src = imgOf(c, 'art_crop'); if (!src) return;
       if (el.tagName === 'IMG') el.src = src; else el.style.backgroundImage = `url("${src}")`;
     });
-  }
-  for (const el of $$('[data-frame]', root)) {
-    const name = el.dataset.frame; el.removeAttribute('data-frame');
-    if (name) getCard(name).then((c) => { el.style.background = frameOf(c); });
   }
   for (const el of $$('.cardimg[data-name]', root)) {
     const { name, set } = el.dataset; el.removeAttribute('data-name');
@@ -186,24 +179,13 @@ function gameRow(g) {
   </div>`;
 }
 
-// A sleeved card: the Binder's building block. x = { display_name, commander, partner, deck_id, deck_name, games, wins }
-function sleeve(x, { seat = null, me = false, title = null, href = null, text = null, cls = '' } = {}) {
-  const cmd = x.commander || '';
-  const fr = cmd ? raw(`data-frame="${esc(cmd)}"`) : '';
-  const inner = html`<div class="mtg-bar" ${fr}><span>${title ?? x.display_name}</span>${seat ? html`<span>${seat}</span>` : ''}</div>
-    <div class="mtg-art" ${cmd ? raw(`data-art="${esc(cmd)}"`) : ''}>${cmd ? '' : 'No deck chosen'}</div>
-    <div class="mtg-bar type" ${fr}><span>${cmd || 'No commander yet'}${x.partner ? ' + ' + x.partner : ''}</span></div>
-    <div class="mtg-text">${text ?? html`${x.deck_id ? html`<a href="#/deck/${x.deck_id}">${x.deck_name}</a>` : 'No deck yet'}<br><b>${x.games ? `${x.wins}–${x.games - x.wins}` : 'No games yet'}</b>`}</div>`;
-  return href
-    ? html`<div class="sleeve ${me ? 'me' : ''} ${cls}"><a class="mtg-card" href="${href}">${inner}</a></div>`
-    : html`<div class="sleeve ${me ? 'me' : ''} ${cls}"><div class="mtg-card">${inner}</div></div>`;
-}
-
 function deckTile(d) {
-  return sleeve(d, {
-    title: d.name, href: `#/deck/${d.id}`, cls: d.status,
-    text: html`${d.display_name}${d.version_no > 1 ? `, v${d.version_no}` : ''}<br><b>${d.games ? `${d.wins}–${d.games - d.wins}` : 'No games yet'}</b>${d.status === 'retired' ? ' · retired' : ''}`,
-  });
+  return html`<a class="deck-tile ${d.status}" href="#/deck/${d.id}">
+    <div class="art" data-art="${d.commander}"></div>
+    <div class="body"><div class="name">${d.name}</div>
+      <small>${d.commander}${d.partner ? ' + ' + d.partner : ''}</small><br>
+      <small>${d.display_name} — ${d.games ? html`${d.wins}–${d.games - d.wins}` : 'no games yet'}${d.version_no > 1 ? `, v${d.version_no}` : ''}</small>
+      ${d.status === 'retired' ? html` ${statusPill('retired')}` : ''}</div></a>`;
 }
 
 // ================================================================ state & nav
@@ -214,12 +196,11 @@ async function loadMe() {
   $('#league-name').textContent = r.league.name; document.title = r.league.name;
 }
 function renderNav(path) {
-  const links = [['/', 'Overview'], ['/pods', 'Pods'], ['/players', 'Players'], ['/decks', 'Decks'], ['/games', 'Games'], ['/events', 'Events'], ['/bans', 'Bans'], ['/sets', 'Sets']];
-  if (state.user) links.splice(4, 0, ['/pool', 'My pool']);
+  const links = [['/', 'Overview'], ['/players', 'Players'], ['/decks', 'Decks'], ['/games', 'Games'], ['/events', 'Pods & events'], ['/bans', 'Bans'], ['/sets', 'Sets']];
+  if (state.user) links.splice(3, 0, ['/pool', 'My pool']);
   if (isAdmin()) links.push(['/admin', 'Organiser']);
   const active = (p) => (p === '/' ? path === '/' : path.startsWith(p)) ? 'active' : '';
-  const tab = { '/': '#d3d8e0', '/pods': '#8fc6a5', '/players': '#c7b5e8', '/decks': '#f2c94c', '/pool': '#9fd3dd', '/games': '#f5b97a', '/events': '#a9b8f0', '/bans': '#f08f7a', '/sets': '#d6c7a1', '/admin': '#b8bec9' };
-  $('#nav').innerHTML = String(html`${links.map(([p, l]) => html`<a href="#${p}" class="tab ${active(p)}" style="background:${tab[p]}" ${active(p) ? raw('aria-current="page"') : ''}>${l}</a>`)}
+  $('#nav').innerHTML = String(html`${links.map(([p, l]) => html`<a href="#${p}" class="${active(p)}">${l}</a>`)}
     <span class="spacer"></span>
     ${state.user ? html`<span class="me"><a href="#/player/${state.user.id}" class="${active('/player/' + state.user.id)}">${state.user.display_name}</a><a href="#/logout">Log out</a></span>`
       : html`<a href="#/login" class="${active('/login')}">Log in</a>`}`);
@@ -234,35 +215,24 @@ const pages = {};
 
 // ---------- overview
 pages.dashboard = async () => {
-  const [d, cyc] = await Promise.all([api('GET', '/dashboard'), api('GET', '/cycles').catch(() => null)]); state.dash = d;
+  const d = await api('GET', '/dashboard'); state.dash = d;
   const open = d.sets.filter((s) => s.released);
   const year = open.length ? Math.max(...open.map((s) => +s.release_date.slice(0, 4))) : 1993;
   const blocks = [...new Set(d.sets.map((s) => s.league_block))];
   const next = d.sets.find((s) => !s.released);
   const nextBlock = next ? d.sets.filter((s) => s.league_block === next.league_block) : [];
   const m = d.mine;
-  const cur = cyc?.current, detail = cur?.detail;
-  const myPod = detail?.rounds.flatMap((r) => r.pods).find((p) => p.players.some((x) => isMe(x.user_id)));
-  const myDecks = state.user ? await api('GET', `/decks?user_id=${state.user.id}&status=current`).catch(() => []) : [];
-  if (m && myPod) m.pods = m.pods.filter((p) => p.pod_id !== myPod.id);
-  const timeline = html`<div class="timeline" aria-label="Set release timeline">
+  main.innerHTML = String(html`
+    <section class="hero">
+      <h1>The league is in <span class="year">${year}</span></h1>
+      <p>${plural(open.length, 'set')} open so far. ${next ? html`${next.league_block} arrives ${monthFmt(next.league_release)} with ${nextBlock.map((s) => s.name).join(', ')}.` : ''}</p>
+      <div class="timeline" aria-label="Set release timeline">
         ${blocks.map((b) => { const ss = d.sets.filter((s) => s.league_block === b); return html`<div class="tl-block">
           <div class="tl-label"><b>${b}</b> ${monthFmt(ss[0].league_release)}</div>
           <div class="tl-sets">${ss.map((s) => html`<a href="#/sets" class="tl-set ${s.released ? 'open' : 'future'}" title="${s.name} — ${s.boosters} boosters">
             <span class="code">${s.code}</span><span>${s.name.replace(/\s*\(.*\)/, '')}</span></a>`)}</div></div>`; })}
-      </div>`;
-  const nextLine = next ? html`${next.league_block} arrives ${monthFmt(next.league_release)} with ${nextBlock.map((s) => s.name).join(', ')}.` : '';
-  main.innerHTML = String(html`
-    ${myPod ? html`<section class="section">
-      <div class="head-row"><h1>Pod ${myPod.pod_no} · your table</h1>
-        <span class="muted">${rangeFmt(cur.starts_on, cur.ends_on)} · ${plural(cur.days_left, 'day')} to play</span></div>
-      <p class="muted">Seat number is turn order. Each sleeve shows the deck that player is bringing.</p>
-      ${myPodBlock(myPod, detail.event.id, myDecks, cur.cycle?.status === 'closed')}
-    </section>` : html`<section class="hero">
-      <h1>The league is in <span class="year">${year}</span></h1>
-      <p>${plural(open.length, 'set')} open so far. ${nextLine}</p>
-      ${timeline}
-    </section>`}
+      </div>
+    </section>
 
     ${m && (m.pods.length || m.to_confirm.length) ? html`<section class="panel alert section">
       <h2>Waiting on you</h2>
@@ -288,14 +258,6 @@ pages.dashboard = async () => {
         </section>
       </div>
       <div>
-        ${myPod ? html`<section class="collection section"><b>Collection so far: 1993–${year}</b><p>${plural(open.length, 'set')} open. ${nextLine}</p></section>` : ''}
-        ${cyc && !myPod ? html`<section class="panel section">
-          <h2>${cyc.upcoming ? 'First pods' : `This ${cycleWord(cyc.settings)}'s pods`}</h2>
-          <p>${rangeFmt(cyc.current.starts_on, cyc.current.ends_on)}. ${cyc.current.detail
-            ? `${cyc.current.detail.rounds.flatMap((r) => r.pods).filter((p) => p.game_id).length} of ${cyc.current.detail.rounds.flatMap((r) => r.pods).length} pods played.`
-            : `${plural(cyc.current.in_count, 'player')} in, pods not made yet.`}</p>
-          <a class="btn small" href="#/pods">See the pods</a>
-        </section>` : ''}
         <section class="panel section">
           <h2>Ban duty</h2>
           ${d.lowest ? html`<p>${who(d.lowest)} has the lowest win rate (${pct(d.lowest.winrate)}) and picks this month's two bans.</p>` : html`<p class="muted">The lowest-win-rate player picks two bans each month. Not enough games yet to say who.</p>`}
@@ -303,7 +265,7 @@ pages.dashboard = async () => {
           <a href="#/bans">${d.banned_count} cards banned</a>
         </section>
         <section class="section">
-          <div class="head-row"><h2>Events</h2><a href="#/events">All</a></div>
+          <div class="head-row"><h2>Pods & events</h2><a href="#/events">All</a></div>
           ${d.events.length ? html`<div class="panel">${d.events.map((e) => html`<p><a href="#/event/${e.id}"><b>${e.name}</b></a> ${statusPill(e.status)}<br><small>${plural(e.entrants, 'player')}${e.starts_at ? ', ' + dateFmt(e.starts_at) : ''}</small></p>`)}</div>`
             : empty('No events running.', isAdmin() ? html`<a class="btn small" href="#/events">Create one</a>` : '')}
         </section>
@@ -312,7 +274,7 @@ pages.dashboard = async () => {
         </div></section>` : ''}
       </div>
     </div>`);
-  hydrate(); wirePods(main);
+  hydrate();
 };
 
 // ---------- players
@@ -351,7 +313,7 @@ pages.player = async ({ id }) => {
     </div>
     <div class="tabs" role="tablist">
       <button role="tab" aria-selected="true" data-tab="decks">Decks (${d.decks.length})</button>
-      <button role="tab" aria-selected="false" data-tab="pool">Card pool (${plural(d.pool.length, 'set')})</button>
+      <button role="tab" aria-selected="false" data-tab="pool">Card pool (${d.pool.length} sets)</button>
       <button role="tab" aria-selected="false" data-tab="games">Games (${d.games.length})</button>
     </div>
     <section data-panel="decks">
@@ -395,7 +357,6 @@ pages.me = async () => {
         <div class="field"><label>Discord name</label><input name="discord_name" value="${u.discord_name}"></div>
       </div>
       <div class="field"><label>Cube Cobra link <span class="hint">— your league card pool</span></label><input name="cube_url" type="url" value="${u.cube_url}" placeholder="https://cubecobra.com/cube/list/…"></div>
-      <div class="field"><label style="display:flex;gap:.5rem;align-items:center;font-weight:400"><input type="checkbox" name="in_rotation" ${u.in_rotation !== 0 ? 'checked' : ''}> Put me in the weekly pods</label></div>
       <div class="field"><label>About you</label><textarea name="bio" style="min-height:100px;font-family:var(--sans);font-size:1rem">${u.bio}</textarea></div>
       <p class="form-error"></p><button class="primary" type="submit">Save profile</button>
     </form>
@@ -790,7 +751,6 @@ const SEEDING = {
 pages.event = async ({ id }) => {
   const [d, myDecks] = await Promise.all([api('GET', '/events/' + id), state.user ? api('GET', `/decks?user_id=${state.user.id}&status=current`) : []]);
   const e = d.event;
-  if (e.kind === 'cycle') return pages.cycleEvent(d);
   const entered = d.entrants.find((x) => isMe(x.user_id) && !x.dropped);
   const lastRound = d.rounds[d.rounds.length - 1];
   const canNext = !lastRound || lastRound.pods.every((p) => p.game_id);
@@ -807,7 +767,7 @@ pages.event = async ({ id }) => {
       </form>${canNext ? '' : html`<p class="muted" style="margin:.6rem 0 0">Every pod in round ${lastRound.round_no} needs a result before the next round.</p>`}<p class="form-error"></p></div>` : ''}
 
     <section class="section"><h2>Rounds</h2>
-      ${d.rounds.length ? html`<div class="bracket">${d.rounds.map((r) => html`<div class="round"><h3>Round ${r.round_no} <small>${r.seeding}</small></h3>${r.pods.map((p) => podCard(p, e.status === 'finished'))}</div>`)}</div>`
+      ${d.rounds.length ? html`<div class="bracket">${d.rounds.map((r) => html`<div class="round"><h3>Round ${r.round_no} <small>${r.seeding}</small></h3>${r.pods.map((p) => podCard(p))}</div>`)}</div>`
         : empty(isAdmin() ? 'No rounds yet. Choose how to seed round 1 above and make the pods.' : 'Pods will appear here once an organiser makes them.')}
     </section>
 
@@ -826,7 +786,13 @@ pages.event = async ({ id }) => {
     </div>`);
   hydrate();
 
-  wirePods(main);
+  // pod interactions
+  for (const f of $$('form[data-link]')) onSubmit(f, async (x) => { await api('PUT', '/pods/' + f.dataset.link, x); toast('Table link saved'); route(); });
+  for (const f of $$('form[data-result]')) onSubmit(f, async (x) => {
+    if (x.winner_id === undefined) throw new Error('Choose who won');
+    await api('POST', `/pods/${f.dataset.result}/result`, { ...x, winner_id: x.winner_id || null });
+    toast('Result reported'); route();
+  });
   if ($('#join')) onSubmit($('#join'), async (x) => { await api('POST', `/events/${e.id}/entrants`, x); toast(entered ? 'Deck updated' : "You're in"); route(); });
   $('#leave')?.addEventListener('click', async () => { await api('DELETE', `/events/${e.id}/entrants/${state.user.id}`); toast('You left the event'); route(); });
   for (const b of $$('[data-drop]')) b.onclick = async () => { await api('DELETE', `/events/${e.id}/entrants/${b.dataset.drop}`); route(); };
@@ -836,220 +802,28 @@ pages.event = async ({ id }) => {
   $('#del-ev')?.addEventListener('click', async () => { if (!confirm('Delete this event and its pods? Games stay logged.')) return; await api('DELETE', '/events/' + e.id); location.hash = '#/events'; });
 };
 
-function podForms(p, { asPanels = false } = {}) {
-  const wrap = asPanels ? 'panel' : '';
-  return html`<details class="${wrap}" style="margin-top:.5rem"><summary>${p.table_link ? 'Change table link' : 'Set up the table'}</summary>
-      <p style="margin:.6rem 0"><a class="btn small" href="${PLAYGROUP_NEW}" target="_blank" rel="noopener">Create a game on Playgroup</a></p>
-      <form data-link="${p.id}" class="row"><label class="sr" for="tl-${p.id}" style="position:absolute;left:-999px">Lobby link</label>
-        <input id="tl-${p.id}" name="table_link" type="url" required placeholder="Paste the lobby link" value="${p.table_link}" style="flex:1;min-width:180px"><button class="small" type="submit">Save</button><p class="form-error"></p></form>
-    </details>
-    <details class="${wrap}" style="margin-top:.5rem"><summary>Report result</summary>
-      <form data-result="${p.id}" style="margin-top:.6rem">
-        ${p.players.map((x) => html`<label style="font-weight:400;display:flex;gap:.5rem;align-items:center"><input type="radio" name="winner_id" value="${x.user_id}"> ${x.display_name} won</label>`)}
-        <label style="font-weight:400;display:flex;gap:.5rem;align-items:center"><input type="radio" name="winner_id" value=""> Nobody won</label>
-        <div class="fields" style="margin-top:.5rem"><div class="field"><input type="number" name="duration_min" placeholder="Minutes played" min="1" aria-label="Minutes played"></div>
-        <div class="field"><input name="notes" placeholder="Anything worth remembering?" aria-label="Notes"></div></div>
-        <button class="small primary" type="submit">Report result</button><p class="form-error"></p>
-      </form></details>`;
-}
-
-const podStatus = (p, closed) => p.game_id
-  ? html`<a href="#/game/${p.game_id}" class="pill ${p.game_status}">${p.game_status === 'confirmed' ? (p.winner_name ? p.winner_name + ' won' : 'Played') : p.game_status === 'pending' ? 'Awaiting confirmation' : 'Disputed'}</a>`
-  : closed ? html`<span class="pill finished">Not played</span>` : p.table_link ? html`<span class="pill running">Table open</span>` : html`<span class="pill pending">No table yet</span>`;
-
-// A pod as a binder pocket: seats in turn order with each commander's art
-function podCard(p, closed = false) {
+function podCard(p) {
   const member = p.players.some((x) => isMe(x.user_id));
-  const can = (member && !closed) || isAdmin();
-  return html`<div class="pod ${member ? 'mine' : ''}">
-    <div class="pod-head"><b>Pod ${p.pod_no}${member ? ' · you' : ''}</b>${podStatus(p, closed)}</div>
-    <ul class="pod-players">${p.players.map((x) => html`<li class="${p.winner_id === x.user_id ? 'winner' : ''}">
-      <span class="seat" title="Turn order">${x.seat}</span><span class="thumb" ${x.commander ? raw(`data-art="${esc(x.commander)}"`) : ''}></span>
-      <span><b><a href="#/player/${x.user_id}" style="color:inherit;text-decoration:none">${x.display_name}</a></b><br><small>${x.commander || 'No deck chosen'}</small></span></li>`)}</ul>
-    ${!p.game_id && p.table_link ? html`<a class="btn small primary" href="${p.table_link}" target="_blank" rel="noopener">Join table</a>` : ''}
-    ${!p.game_id && can ? podForms(p) : ''}
+  const can = member || isAdmin();
+  return html`<div class="pod ${member ? 'mine' : ''} ${p.game_id ? 'done' : ''}">
+    <div class="pod-head"><b>Pod ${p.pod_no}</b>${p.game_id ? html`<a href="#/game/${p.game_id}" class="pill ${p.game_status}">${p.game_status === 'confirmed' ? 'Result in' : p.game_status === 'pending' ? 'Awaiting confirmation' : 'Disputed'}</a>` : html`<small class="muted">${p.players.length} players</small>`}</div>
+    <ol>${p.players.map((x) => html`<li class="${p.winner_id === x.user_id ? 'winner' : ''}">${x.display_name}</li>`)}</ol>
+    ${!p.game_id ? html`
+      ${p.table_link ? html`<a class="btn small primary" href="${p.table_link}" target="_blank" rel="noopener">Join table</a>` : html`<small class="muted">No table yet.</small>`}
+      ${can ? html`<details style="margin-top:.6rem"><summary>${p.table_link ? 'Change table link' : 'Set up the table'}</summary>
+        <p style="margin:.5rem 0"><a class="btn small" href="${PLAYGROUP_NEW}" target="_blank" rel="noopener">Create a game on Playgroup</a></p>
+        <form data-link="${p.id}" class="row"><input name="table_link" type="url" required placeholder="Paste the lobby link" value="${p.table_link}" style="flex:1"><button class="small" type="submit">Save</button><p class="form-error"></p></form>
+      </details>
+      <details style="margin-top:.4rem"><summary>Report result</summary>
+        <form data-result="${p.id}" style="margin-top:.5rem">
+          ${p.players.map((x) => html`<label style="font-weight:400"><input type="radio" name="winner_id" value="${x.user_id}"> ${x.display_name} won</label>`)}
+          <label style="font-weight:400"><input type="radio" name="winner_id" value=""> Nobody won</label>
+          <div class="field" style="margin-top:.5rem"><input type="number" name="duration_min" placeholder="Minutes played" min="1"></div>
+          <div class="field"><input name="notes" placeholder="Anything worth remembering?"></div>
+          <button class="small primary" type="submit">Report result</button><p class="form-error"></p>
+        </form></details>` : ''}` : ''}
   </div>`;
 }
-
-// Your pod, big: four sleeved cards in turn order plus everything you need to play it
-function myPodBlock(pod, eventId, myDecks, closed = false) {
-  const me = pod.players.find((x) => isMe(x.user_id));
-  return html`<div class="sleeves">${pod.players.map((x) => sleeve(x, { seat: x.seat, me: isMe(x.user_id) }))}</div>
-    <div class="row" style="margin-top:1.2rem">
-      ${pod.game_id ? html`<a class="btn" href="#/game/${pod.game_id}">See the result</a>`
-        : pod.table_link ? html`<a class="btn primary" href="${pod.table_link}" target="_blank" rel="noopener">Join table on Playgroup</a>`
-        : html`<a class="btn primary" href="${PLAYGROUP_NEW}" target="_blank" rel="noopener">Create a table on Playgroup</a>`}
-      ${me?.deck_id ? html`<button type="button" data-copy-deck="${me.deck_id}">Copy my deck for Playgroup</button>` : ''}
-      ${podStatus(pod, closed)}
-    </div>
-    ${!pod.game_id && !closed ? html`<div class="grid halves" style="margin-top:1rem;gap:1rem;align-items:start">${podForms(pod, { asPanels: true })}</div>` : ''}
-    ${eventId && myDecks.length && !pod.game_id && !closed ? html`<form class="row" data-deck-event="${eventId}" style="margin-top:1rem">
-      <label for="bring-${eventId}" style="margin:0">Deck you're bringing</label>
-      <select id="bring-${eventId}" name="deck_id" style="width:auto;min-width:220px">${myDecks.map((d) => html`<option value="${d.id}" ${me?.deck_id === d.id ? 'selected' : ''}>${d.name} (${d.commander})</option>`)}</select>
-      <button class="small" type="submit">Save</button><p class="form-error"></p></form>` : ''}
-    ${!myDecks.length && state.user && !pod.game_id ? html`<p style="margin-top:1rem"><a href="#/decks/new">Add a deck</a> so your sleeve shows what you're bringing.</p>` : ''}`;
-}
-
-async function deckAsText(id) {
-  const d = await api('GET', '/decks/' + id);
-  const v = d.version, cmds = [v.commander, v.partner].filter(Boolean);
-  const merged = new Map();
-  for (const c of v.cards) { const k = normName(c.name); if (cmds.some((n) => normName(n) === k)) continue; const m = merged.get(k); if (m) m.qty += c.qty; else merged.set(k, { ...c }); }
-  return [...cmds.map((c) => `1 ${c}`), ...[...merged.values()].map((c) => `${c.qty} ${c.name}`)].join('\n');
-}
-
-// ---------- weekly / fortnightly pods
-const rangeFmt = (a, b) => {
-  const A = new Date(a + 'T12:00:00Z'), B = new Date(b + 'T12:00:00Z');
-  const d = (x, o) => x.toLocaleDateString('en-GB', { timeZone: 'UTC', ...o });
-  return A.getUTCMonth() === B.getUTCMonth() ? `${d(A, { day: 'numeric' })}–${d(B, { day: 'numeric', month: 'short' })}` : `${d(A, { day: 'numeric', month: 'short' })} – ${d(B, { day: 'numeric', month: 'short' })}`;
-};
-const cycleWord = (s) => (+s.cycle_length_days === 14 ? 'fortnight' : 'week');
-
-function podsGrid(detail, closed) {
-  const mineFirst = (pods) => [...pods].sort((a, b) => (b.players.some((x) => isMe(x.user_id)) ? 1 : 0) - (a.players.some((x) => isMe(x.user_id)) ? 1 : 0) || a.pod_no - b.pod_no);
-  const byes = detail.cycle?.byes || [];
-  return html`${detail.rounds.map((r) => html`
-    ${detail.rounds.length > 1 ? html`<h2>Round ${r.round_no}</h2>` : ''}
-    <div class="pod-grid">${mineFirst(r.pods).map((p) => podCard(p, closed))}</div>
-    ${byes.filter((b) => b.round_no === r.round_no).length ? html`<p class="muted">Sitting out${detail.rounds.length > 1 ? ' this round' : ''}: ${byes.filter((b) => b.round_no === r.round_no).map((b) => b.display_name).join(', ')}</p>` : ''}`)}`;
-}
-
-pages.pods = async () => {
-  const [c, myDecks] = await Promise.all([api('GET', '/cycles'), state.user ? api('GET', `/decks?user_id=${state.user.id}&status=current`) : []]);
-  const s = c.settings, word = cycleWord(s), cur = c.current, next = c.next;
-  const detail = cur.detail;
-  const myPod = detail?.rounds.flatMap((r) => r.pods).find((p) => p.players.some((x) => isMe(x.user_id)));
-  const played = detail ? detail.rounds.flatMap((r) => r.pods).filter((p) => p.game_id).length : 0;
-  const total = detail ? detail.rounds.flatMap((r) => r.pods).length : 0;
-  const me = c.me;
-  const availability = (w, out, label) => html`<div class="row" style="justify-content:space-between">
-      <span><b>${label}</b> ${rangeFmt(w.starts_on, w.ends_on)}<br><small class="muted">${plural(w.in_count, 'player')} in${w.out?.length ? `, ${w.out.length} sitting out` : ''}</small></span>
-      ${me?.in_rotation ? html`<button class="${out ? 'primary' : ''}" data-avail="${w.starts_on}" data-to="${out ? '1' : '0'}">${out ? "I'm in after all" : 'Sit this one out'}</button>` : ''}
-    </div>${me?.in_rotation ? html`<p style="margin:.4rem 0 0"><small>${out ? "You're sitting this one out." : "You're in."}</small></p>` : ''}`;
-  main.innerHTML = String(html`
-    <div class="head-row"><div>
-      <h1>${c.upcoming ? 'First pods' : `This ${word}'s pods`}</h1>
-      <p class="muted" style="margin:0">${rangeFmt(cur.starts_on, cur.ends_on)}, ${c.upcoming ? `starts ${dateFmt(cur.starts_on)}` : `${plural(cur.days_left, 'day')} left`}. Four-player free-for-all${s.rounds_per_cycle > 1 ? `, ${s.rounds_per_cycle} pods each` : ''}.</p>
-    </div>${detail ? html`<span class="muted">${played} of ${total} pods played</span>` : ''}</div>
-
-    ${me && !me.in_rotation ? html`<div class="panel alert section"><p style="margin:0">You're not in the weekly pods. <a href="#/me">Turn it on in your profile</a> to be included.</p></div>` : ''}
-
-    <div class="grid two">
-      <section>
-        ${detail ? html`
-          ${myPod ? html`<h2>Your table · pod ${myPod.pod_no}</h2>
-            <p class="muted">Seat number is turn order. ${myPod.table_link || myPod.game_id ? '' : 'Whoever is free first: create a Playgroup table and paste the link in.'}</p>
-            ${myPodBlock(myPod, detail.event.id, myDecks, cur.cycle?.status === 'closed')}
-            <h2 style="margin-top:2.2rem">All pods</h2>` : ''}
-          ${podsGrid(detail, cur.cycle?.status === 'closed')}`
-        : html`<div class="panel"><p>${c.upcoming ? `Pods for the first ${word} haven't been made yet.` : `Pods for this ${word} haven't been made yet.`}
-            ${s.auto_generate ? html`They're made automatically on the morning of ${dateFmt(cur.starts_on)}${c.upcoming ? '' : ' — or an organiser can make them now'}.` : 'An organiser will make them.'}</p>
-            <p class="muted" style="margin:0">${plural(cur.in_count, 'player')} ${cur.in_count === 1 ? 'is' : 'are'} in so far.</p></div>`}
-      </section>
-      <aside class="stack">
-        <div class="panel"><h3>Who's playing</h3>
-          ${!detail && !next.same_as_current ? html`${availability(cur, me?.out_current, 'This ' + word)}<hr style="border:0;border-top:1px solid var(--line);margin:1rem 0">` : ''}
-          ${availability(next, me?.out_next, next.same_as_current ? 'First ' + word : 'Next ' + word)}
-          ${!state.user ? html`<p><a href="#/login">Log in</a> to say whether you're playing.</p>` : ''}
-        </div>
-        ${isAdmin() ? organiserPodsPanel(c) : ''}
-      </aside>
-    </div>
-
-    ${c.history.length ? html`<section class="section" style="margin-top:2rem"><h2>Recent ${word}s</h2><div class="panel table-wrap"><table>
-      <thead><tr><th>Dates</th><th class="num">Pods played</th><th>Status</th><th></th></tr></thead><tbody>
-      ${c.history.map((h) => html`<tr><td>${rangeFmt(h.starts_on, h.ends_on)}</td><td class="num">${h.played} of ${h.pods}</td>
-        <td>${h.status === 'closed' ? statusPill('finished', 'Finished') : h.starts_on > c.today ? statusPill('open', 'Coming up') : statusPill('running', 'On now')}</td>
-        <td>${h.event_id ? html`<a class="btn small" href="#/event/${h.event_id}">Open</a>` : ''}</td></tr>`)}
-      </tbody></table></div></section>` : ''}`);
-  hydrate();
-  wirePods(main);
-  for (const b of $$('[data-avail]')) b.onclick = async () => {
-    await api('PUT', '/cycles/availability', { starts_on: b.dataset.avail, available: b.dataset.to === '1' });
-    toast(b.dataset.to === '1' ? "You're in" : "You're sitting this one out"); route();
-  };
-  if (isAdmin()) wireOrganiserPods(c);
-};
-
-function organiserPodsPanel(c) {
-  const s = c.settings, cur = c.current, next = c.next;
-  const anyPlayed = cur.detail?.rounds.some((r) => r.pods.some((p) => p.game_id));
-  return html`<form class="panel" id="cycle-settings"><h3>Organiser</h3>
-    <div class="field"><label>Cycle length</label><select name="cycle_length_days"><option value="7" ${s.cycle_length_days === 7 ? 'selected' : ''}>Weekly</option><option value="14" ${s.cycle_length_days === 14 ? 'selected' : ''}>Fortnightly</option></select></div>
-    <div class="field"><label>First cycle starts</label><input type="date" name="cycle_anchor" value="${s.cycle_anchor}" required>
-      <small class="muted">Set the length and start date once. Changing them mid-season can make a new cycle overlap the current one.</small></div>
-    <div class="field"><label>Pods per player each cycle</label><select name="rounds_per_cycle">${[1, 2, 3].map((n) => html`<option ${s.rounds_per_cycle === n ? 'selected' : ''}>${n}</option>`)}</select></div>
-    <div class="field"><label>When numbers don't divide by four</label><select name="pod_mode">
-      <option value="fill" ${s.pod_mode === 'fill' ? 'selected' : ''}>Everyone plays — use pods of 3</option>
-      <option value="byes" ${s.pod_mode === 'byes' ? 'selected' : ''}>Only 4-player pods — extras sit out in turn</option></select></div>
-    <div class="field"><label>Pairing</label><select name="pairing">
-      <option value="mix" ${s.pairing === 'mix' ? 'selected' : ''}>Mix up opponents</option>
-      <option value="balanced" ${s.pairing === 'balanced' ? 'selected' : ''}>Mix up opponents and spread win rates</option></select></div>
-    <div class="field"><label style="display:flex;gap:.5rem;align-items:center;font-weight:400"><input type="checkbox" name="auto_generate" ${s.auto_generate ? 'checked' : ''}> Make pods automatically on the first day</label></div>
-    <p class="form-error"></p>
-    <button type="submit">Save settings</button>
-    <hr style="border:0;border-top:1px solid var(--line);margin:1.2rem 0">
-    <div class="stack">
-      <button type="button" id="preview" data-start="${cur.detail ? next.starts_on : cur.starts_on}">Preview ${cur.detail ? 'next' : 'this'} cycle's pods</button>
-      ${cur.detail ? (next.same_as_current ? '' : html`<button type="button" id="gen-next" data-start="${next.starts_on}">Make next cycle's pods early</button>`)
-        : html`<button type="button" class="primary" id="gen-now" data-start="${cur.starts_on}">Make pods now</button>`}
-      ${cur.detail ? html`<button type="button" id="remake" class="danger" data-start="${cur.starts_on}" ${anyPlayed ? 'disabled' : ''}>Remake this cycle's pods</button>
-        ${anyPlayed ? html`<small class="muted">Can't remake: a result is already in.</small>` : html`<small class="muted">Use this if someone dropped out. Table links are lost.</small>`}` : ''}
-      ${c.discord ? html`<small class="muted">New pods are posted to Discord.</small>` : html`<small class="muted">Add a DISCORD_WEBHOOK_URL secret to post pods to Discord.</small>`}
-    </div>
-    <div id="preview-out"></div>
-  </form>`;
-}
-
-function wireOrganiserPods(c) {
-  onSubmit($('#cycle-settings'), async (f) => {
-    await api('PUT', '/cycles/settings', { ...f, auto_generate: !!f.auto_generate });
-    toast('Settings saved'); route();
-  });
-  $('#preview').onclick = async (e) => {
-    const out = $('#preview-out'); out.innerHTML = '<p class="muted">Working it out…</p>';
-    try {
-      const p = await api('POST', '/cycles/preview', { starts_on: e.target.dataset.start });
-      out.innerHTML = String(html`<h3 style="margin-top:1rem">Preview: ${rangeFmt(p.starts_on, p.ends_on)}</h3>
-        ${p.rounds[0].pods.length ? p.rounds.map((r, i) => html`${p.rounds.length > 1 ? html`<p><b>Round ${i + 1}</b></p>` : ''}
-          <ol style="padding-left:1.2rem">${r.pods.map((pod) => html`<li>${pod.map((x) => x.display_name).join(', ')}</li>`)}</ol>
-          ${r.byes.length ? html`<p class="muted">Sitting out: ${r.byes.map((x) => x.display_name).join(', ')}</p>` : ''}`)
-          : html`<p class="form-error">Only ${p.players} in — need at least 3.</p>`}
-        <small class="muted">This is one possible draw — making the pods draws again.</small>`);
-    } catch (x) { out.innerHTML = `<p class="form-error">${esc(x.message)}</p>`; }
-  };
-  const gen = async (btn, replace) => {
-    btn.disabled = true;
-    try { await api('POST', '/cycles/generate', { starts_on: btn.dataset.start, replace }); toast('Pods made'); route(); }
-    catch (x) { toast(x.message, true); btn.disabled = false; }
-  };
-  $('#gen-now')?.addEventListener('click', (e) => gen(e.target, false));
-  $('#gen-next')?.addEventListener('click', (e) => { if (confirm('Make next cycle\'s pods now? Anyone who marks themselves out after this won\'t be removed automatically.')) gen(e.target, false); });
-  $('#remake')?.addEventListener('click', (e) => { if (confirm('Throw away these pods and draw new ones? Table links already pasted will be lost.')) gen(e.target, true); });
-}
-
-// Table-link and result forms on pod cards (used by the Pods page and cycle event pages)
-function wirePods(root) {
-  for (const f of $$('form[data-deck-event]', root)) onSubmit(f, async (x) => { await api('PUT', `/events/${f.dataset.deckEvent}/deck`, { deck_id: x.deck_id || null }); toast('Deck saved'); route(); });
-  for (const b of $$('[data-copy-deck]', root)) b.onclick = async () => copyText(await deckAsText(b.dataset.copyDeck), 'Decklist copied — paste it into Playgroup');
-  for (const f of $$('form[data-link]', root)) onSubmit(f, async (x) => { await api('PUT', '/pods/' + f.dataset.link, x); toast('Table link saved'); route(); });
-  for (const f of $$('form[data-result]', root)) onSubmit(f, async (x) => {
-    if (x.winner_id === undefined) throw new Error('Choose who won');
-    await api('POST', `/pods/${f.dataset.result}/result`, { ...x, winner_id: x.winner_id || null });
-    toast('Result reported — another player in the pod needs to confirm it'); route();
-  });
-}
-
-pages.cycleEvent = async (d) => {
-  const c = d.cycle, closed = c?.status === 'closed';
-  main.innerHTML = String(html`<div class="head-row"><div><h1>${d.event.name}</h1>
-      <div class="row">${statusPill(closed ? 'finished' : 'running', closed ? 'Finished' : 'On now')}<a href="#/pods">All pods</a></div></div></div>
-    <div class="grid two"><section>${podsGrid(d, closed)}</section>
-    <section class="panel" style="align-self:start"><h2>Results</h2>${d.standings.some((s) => s.played) ? html`<table><thead><tr><th>Player</th><th class="num">Played</th><th class="num">Wins</th></tr></thead><tbody>
-      ${d.standings.filter((s) => s.played).map((s) => html`<tr><td>${s.display_name}</td><td class="num">${s.played}</td><td class="num">${s.wins}</td></tr>`)}</tbody></table>` : html`<p class="muted">No confirmed results yet.</p>`}</section></div>`);
-  hydrate(); wirePods(main);
-};
 
 // ---------- bans
 pages.bans = async () => {
@@ -1122,7 +896,7 @@ pages.sets = async (_, q) => {
 // ---------- organiser
 pages.admin = async () => {
   if (!isAdmin()) { main.innerHTML = String(empty('Organisers only.')); return; }
-  const [pools, pend, disp, users, log] = await Promise.all([api('GET', '/pool?status=pending'), api('GET', '/games?status=pending'), api('GET', '/games?status=disputed'), api('GET', '/admin/users'), api('GET', '/admin/audit')]);
+  const [pools, pend, disp, users] = await Promise.all([api('GET', '/pool?status=pending'), api('GET', '/games?status=pending'), api('GET', '/games?status=disputed'), api('GET', '/admin/users')]);
   main.innerHTML = String(html`<h1>Organiser</h1>
     <div class="grid halves section">
       <section><h2>Pools to verify (${pools.length})</h2>${pools.length ? html`<div class="panel table-wrap"><table><tbody>${pools.map((p) => html`<tr>
@@ -1131,21 +905,16 @@ pages.admin = async () => {
       <section><h2>Games needing attention (${pend.length + disp.length})</h2>${pend.length + disp.length ? html`<div class="panel">${[...disp, ...pend].map(gameRow)}</div>` : empty('Nothing waiting.')}</section>
     </div>
     <section class="section"><div class="head-row"><h2>Players</h2><a class="btn small" href="/api/admin/export" download>Download a backup (JSON)</a></div>
-      <div class="panel table-wrap"><table><thead><tr><th>Player</th><th>Username</th><th>Role</th><th>Active</th><th>Weekly pods</th><th>Reset password</th><th></th></tr></thead><tbody>
+      <div class="panel table-wrap"><table><thead><tr><th>Player</th><th>Username</th><th>Role</th><th>Active</th><th>Reset password</th><th></th></tr></thead><tbody>
       ${users.map((u) => html`<tr data-uid="${u.id}"><td>${u.display_name}</td><td>@${u.username}</td>
         <td><select name="role" style="width:auto"><option value="player" ${u.role === 'player' ? 'selected' : ''}>Player</option><option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Organiser</option></select></td>
         <td><input type="checkbox" name="active" ${u.active ? 'checked' : ''} aria-label="Active"></td>
-        <td><input type="checkbox" name="in_rotation" ${u.in_rotation ? 'checked' : ''} aria-label="In weekly pods"></td>
         <td><input name="new_password" type="text" placeholder="New password" autocomplete="off" style="max-width:12rem"></td>
         <td><button class="small" data-save="${u.id}">Save</button></td></tr>`)}</tbody></table></div>
-      <p><small>New players sign up with the league code you set when deploying. Share the site link and code in your Discord.</small></p></section>
-    <section class="section"><h2>Recent organiser activity</h2>
-      ${log.length ? html`<div class="panel table-wrap"><table><thead><tr><th>When</th><th>Who</th><th>What</th></tr></thead><tbody>
-        ${log.slice(0, 40).map((a) => html`<tr><td>${dateFmt(a.created_at)}</td><td>${a.display_name || html`<span class="muted">Scheduled job</span>`}</td><td><b>${a.action.replace(/_/g, ' ')}</b> <small class="muted">${a.detail}</small></td></tr>`)}
-      </tbody></table></div>` : empty('Nothing logged yet.')}</section>`);
+      <p><small>New players sign up with the league code you set when deploying. Share the site link and code in your Discord.</small></p></section>`);
   for (const b of $$('[data-save]')) b.onclick = async () => {
     const tr = b.closest('tr'); const v = (n) => $(`[name=${n}]`, tr);
-    try { await api('PUT', '/admin/users/' + b.dataset.save, { role: v('role').value, active: v('active').checked, in_rotation: v('in_rotation').checked, new_password: v('new_password').value || undefined }); v('new_password').value = ''; toast('Saved'); }
+    try { await api('PUT', '/admin/users/' + b.dataset.save, { role: v('role').value, active: v('active').checked, new_password: v('new_password').value || undefined }); v('new_password').value = ''; toast('Saved'); }
     catch (x) { toast(x.message, true); }
   };
 };
@@ -1181,7 +950,7 @@ const ROUTES = [
   [/^\/decks$/, 'decks'], [/^\/decks\/new$/, 'deckForm'], [/^\/deck\/(?<id>\d+)\/update$/, 'deckForm'], [/^\/deck\/(?<id>\d+)$/, 'deck'],
   [/^\/pool$/, 'pool'], [/^\/pool\/(?<id>\d+)$/, 'poolView'],
   [/^\/games$/, 'games'], [/^\/games\/new$/, 'gameForm'], [/^\/game\/(?<id>\d+)$/, 'game'],
-  [/^\/pods$/, 'pods'], [/^\/events$/, 'events'], [/^\/event\/(?<id>\d+)$/, 'event'],
+  [/^\/events$/, 'events'], [/^\/event\/(?<id>\d+)$/, 'event'],
   [/^\/bans$/, 'bans'], [/^\/sets$/, 'sets'], [/^\/admin$/, 'admin'], [/^\/login$/, 'login'], [/^\/logout$/, 'logout'],
 ];
 let routeSeq = 0;

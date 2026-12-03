@@ -8,27 +8,13 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = ["/api/*"]
 
-# Daily job: makes the new cycle's pods when one starts, closes finished cycles, tidies sessions. Times are UTC.
-[triggers]
-crons = ["0 7 * * *"]
-
-# Logs (failed logins, scheduled job results) in the Cloudflare dashboard → Workers → Logs
-[observability]
-enabled = true
-
 [vars]
 LEAGUE_NAME = "Nerdvana Progression League"
-# Players need this many confirmed games before they appear on the win-rate table
+# Players need this many confirmed games before they appear on the winrate table
 MIN_GAMES_FOR_RANK = "3"
 # Set to "true" to hide everything from people who aren't logged in
 PRIVATE = "false"
-# Your site's address — used for the link in Discord pod posts
-SITE_URL = ""
-# Password hashing cost (10000–100000). Lower it only if logins hit "exceeded CPU" on the free plan.
-PBKDF2_ITERATIONS = "100000"
-# Secrets (never put these here):
-#   npx wrangler secret put LEAGUE_CODE            code players need to sign up
-#   npx wrangler secret put DISCORD_WEBHOOK_URL    optional: post each cycle's pods to a Discord channel
+# LEAGUE_CODE is a secret: npx wrangler secret put LEAGUE_CODE
 
 [[d1_databases]]
 binding = "DB"
