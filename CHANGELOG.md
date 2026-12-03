@@ -4,6 +4,11 @@ Each version is named after the next set in the league's progression order, star
 
 Versions are `major.minor.patch`: a new feature set bumps the middle number, a fix-only update bumps the last.
 
+## 0.6.2, Revised (3 Dec 2026)
+- **Spelling suggestions:** a card that isn't in any open set gets up to three "Did you mean" suggestions from the open sets' card lists (typos, swapped letters, missing apostrophes or accents, names cut short). One click fixes it, *Use the first suggestion for all* fixes every one, and each fix can be undone.
+- The one-set upload's error message suggests the right spelling too, e.g. "Lightning Blot (did you mean Lightning Bolt?)".
+- Misspelt cards under a set heading are listed with the other cards that weren't found, instead of as "not printed in the set given".
+
 ## 0.6.1, Revised (3 Dec 2026)
 - Pool uploads only use sets that are open in the league. A set code for any other set (exports often tag the printing, like `(M11)`) is ignored, and the card is matched to the open sets that printed it. The preview says how many codes were ignored.
 - Card lists are only ever fetched from Scryfall for open sets, which fixes "Couldn't get the Magic 2011 card list from Scryfall".

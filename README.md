@@ -13,6 +13,7 @@ The look is the "Binder": a collector's binder with divider tabs for each sectio
   - **Copy for Playgroup** puts a plain list on the clipboard to paste into Playgroup Live's deck import.
 - **Card pool submissions:** players paste their **whole pool** at once (or pick several files), or upload one set at a time. Organisers review each set's pool as card images.
   - Each card's set comes from its set code (`(ARN)` or `[ARN]`), a set named on its own line above it (`Alpha`, `# Arabian Nights`), the file name, or else the open set that printed it. Cards printed in more than one open set go with the rest of the list and can be moved before submitting.
+  - Cards that aren't in any open set get "Did you mean" spelling suggestions from the open sets' card lists, fixable in one click.
   - **Checked on submission:** every card must have been printed in its set, against Scryfall's card list for that set. Lists are fetched once per set and kept in the database (`set_cards`). Basic lands are allowed in any set. A set Scryfall has no list for is saved and marked for the organisers to check.
   - **Check against Scryfall** confirms every card was actually printed in that set.
   - Organisers then verify or reject it with a note. Duplicate submissions for the same set get flagged.

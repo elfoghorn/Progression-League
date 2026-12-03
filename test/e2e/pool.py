@@ -20,6 +20,8 @@ p,_=call('GET',f"/pool/{r['id']}"); print('2ED check:', p['check']); assert p['c
 # a card from another set is refused, naming it
 e,_=call('POST','/pool',{'set_code':'LEA','raw_text':'1 Volcanic Island\n1 Lightning Bolt\n1 Made Up Card'},tok=kat,expect=400); print('refused:', e)
 assert 'Volcanic Island' in e['error'] and 'Made Up Card' in e['error'] and 'Lightning Bolt' not in e['error']
+e,_=call('POST','/pool',{'set_code':'LEA','raw_text':'1 Lightning Blot\n1 Lord of teh Pit'},tok=kat,expect=400); print('suggested:', e['error'])
+assert 'Lightning Blot (did you mean Lightning Bolt?)' in e['error'] and 'Lord of teh Pit (did you mean Lord of the Pit?)' in e['error']
 # loading page by page through the endpoint
 for code in ['LEB','ARN','ATQ','LEG']:
     while True:
@@ -44,4 +46,5 @@ r,_=call('POST','/pool',{'set_code':dk,'raw_text':'1 Anything'},tok=kat); p,_=ca
 hits=open('/tmp/scryfall_hits.log').read().split('\n'); print('scryfall calls:', len([h for h in hits if h]))
 # second load of a finished set doesn't call Scryfall again
 n=len([h for h in hits if h]); call('POST','/sets/ARN/cards',tok=kat); assert len([h for h in open('/tmp/scryfall_hits.log').read().split('\n') if h])==n
+nm,_=call('GET','/sets/names',tok=kat); print('names from open sets:', len(nm)); assert any(n=='Juzám Djinn' for n,_ in nm)
 print('POOL OK')

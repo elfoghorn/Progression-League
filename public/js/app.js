@@ -1,5 +1,5 @@
 // Progression League — browser app (no build step)
-import { parseList, deckCards, normName, countCards, BASICS } from './cardlist.js';
+import { parseList, deckCards, normName, countCards, BASICS, suggestNames } from './cardlist.js';
 
 // ================================================================ utilities
 class Raw { constructor(s) { this.s = s; } toString() { return this.s; } }
@@ -672,7 +672,7 @@ function headingSet(line, sets) {
 // Only sets open in the league count. A set code for any other set (exports often tag the printing,
 // like "(M11)") is ignored, and the card is matched to the open sets that printed it instead.
 // -> { items: [{ id, key, name, qty, stated (open set code or null), how }], ignored: { code: count } }
-function parsePool(sources, sets) {
+function parsePool(sources, sets, renames = new Map()) {
   const known = new Set(sets.map((s) => s.code)), isOpen = new Set(sets.filter((s) => s.released).map((s) => s.code));
   const items = new Map(), ignored = {};
   for (const src of sources) {
@@ -686,11 +686,13 @@ function parsePool(sources, sets) {
       const fixed = line.replace(/\s*\[([A-Za-z0-9]{2,6})\]\s*$/, (m, c) => known.has(c.toUpperCase()) ? ` (${c})` : m);
       const c = parseList(fixed).cards[0];
       if (!c) continue;
+      const fix = renames.get(normName(c.name));
+      if (fix) { c.typed = c.name; c.name = fix; }
       if (c.set && !isOpen.has(c.set)) ignored[c.set] = (ignored[c.set] || 0) + c.qty;
       const own = c.set && isOpen.has(c.set) ? c.set : null;
       const stated = own || current?.code || null;
       const key = normName(c.name), id = key + '|' + (stated || '');
-      const it = items.get(id) || { id, key, name: c.name, qty: 0, stated, how: own ? 'code' : stated ? how : null };
+      const it = items.get(id) || { id, key, name: c.name, typed: c.typed, qty: 0, stated, how: own ? 'code' : stated ? how : null };
       it.qty += c.qty; items.set(id, it);
     }
   }
@@ -822,7 +824,8 @@ pages.pool = async (_, q) => {
       ${r.chosen || r.status === 'multi' || r.status === 'auto' ? '' : html`<option value="">Choose…</option>`}
       ${r.options.map((c) => html`<option value="${c}" ${r.assigned === c ? 'selected' : ''}>${fullName(c)}</option>`)}
       <option value="skip" ${r.skipped ? 'selected' : ''}>Leave it out</option></select>`;
-  const cardRow = (r, note) => html`<li style="margin:.25rem 0">${r.qty} <span class="cardname" data-card="${r.name}">${r.name}</span> ${note}</li>`;
+  const cardRow = (r, note) => html`<li style="margin:.25rem 0">${r.qty} <span class="cardname" data-card="${r.name}">${r.name}</span> ${note}
+    ${r.suggest?.length ? html`<br><small class="muted">Did you mean</small> ${r.suggest.map((n) => html`<button type="button" class="small" data-rename="${r.key}" data-to="${n}">${n}</button> `)}` : ''}</li>`;
   const list = (title, open, items, hint, extra = '') => items.length ? html`<details class="panel" style="margin-bottom:.8rem" ${open ? 'open' : ''}>
       <summary><b>${title}</b></summary>${hint ? html`<p class="muted" style="margin:.5rem 0"><small>${hint}</small></p>` : ''}${extra}
       <ul style="list-style:none;padding:0;margin:.5rem 0 0">${items}</ul></details>` : '';
@@ -833,7 +836,9 @@ pages.pool = async (_, q) => {
     for (const r of live) { if (!by.has(r.assigned)) by.set(r.assigned, []); by.get(r.assigned).push(r); }
     groups = [...by].map(([code, rs]) => ({ code, rows: rs, count: rs.reduce((n, r) => n + r.qty, 0) }))
       .sort((a, b) => byCode.get(a.code).sort_order - byCode.get(b.code).sort_order);
-    const wrong = rows.filter((r) => r.status === 'wrong' || r.status === 'closed'), missing = rows.filter((r) => r.status === 'missing');
+    // A card no open set printed is "not found" (usually a spelling problem), even if it sat under a set heading
+    const nowhere = (r) => r.status === 'missing' || (['wrong', 'closed'].includes(r.status) && !r.printed.length);
+    const wrong = rows.filter((r) => ['wrong', 'closed'].includes(r.status) && !nowhere(r)), missing = rows.filter(nowhere);
     const multi = rows.filter((r) => r.status === 'multi'), auto = rows.filter((r) => r.status === 'auto');
     const blockers = rows.filter(blocking).length;
     const ready = groups.filter((g) => !skipSet.has(g.code));
@@ -850,9 +855,12 @@ pages.pool = async (_, q) => {
       ${list(`${plural(wrong.length, 'card')} not printed in the set given`, true,
         wrong.map((r) => cardRow(r, html`<small class="muted">— ${r.status === 'closed' ? `${setName(r.stated)} isn't open yet` : `listed under ${setName(r.stated)}`}${r.options.length ? '. Move to' : ', and no open set printed it'}</small> ${pick(r, 'Set for ' + r.name)}`)),
         'Pick the set it came from, or leave it out.')}
+      ${renames.size ? html`<div class="panel" style="margin-bottom:.8rem"><b>Spelling fixed</b><ul style="list-style:none;padding:0;margin:.4rem 0 0">
+        ${[...renames].map(([k, to]) => html`<li style="margin:.2rem 0">${items.find((i) => normName(i.name) === normName(to) && i.typed)?.typed || k} → <b>${to}</b> <button type="button" class="small" data-unrename="${k}">Undo</button></li>`)}</ul></div>` : ''}
+      ${rows.filter((r) => r.suggest?.length).length > 1 ? html`<p><button type="button" id="fix-all">Use the first suggestion for all ${rows.filter((r) => r.suggest?.length).length} misspelt cards</button></p>` : ''}
       ${list(`${plural(missing.length, 'card')} not found in any open set`, true,
         missing.map((r) => cardRow(r, html`<label style="display:inline;font-weight:400;margin-left:.4rem"><input type="checkbox" data-skip="${r.id}" ${r.skipped ? 'checked' : ''}> Leave it out</label>`)),
-        'Check the spelling, or add the set code if it’s from a set that isn’t open yet. To fix a card, edit the list above.')}
+        'Pick a suggested spelling, or check it on Scryfall. Cards from sets that aren’t open yet can’t be submitted.')}
       ${list(`${plural(multi.length, 'card')} printed in more than one open set`, multi.length <= 25,
         multi.map((r) => cardRow(r, pick(r, 'Set for ' + r.name))),
         'These have no set code or heading, and more than one open set printed them. They’ve been put with the rest of your list. Change any that came from another set.',
@@ -867,14 +875,23 @@ pages.pool = async (_, q) => {
     for (const c of $$('[data-set]', out)) c.onchange = () => { c.checked ? skipSet.delete(c.dataset.set) : skipSet.add(c.dataset.set); draw(); };
     for (const sel of $$('[data-choose]', out)) sel.onchange = () => { if (sel.value) choices.set(sel.dataset.choose, sel.value); else choices.delete(sel.dataset.choose); recompute(); };
     for (const c of $$('[data-skip]', out)) c.onchange = () => { c.checked ? choices.set(c.dataset.skip, 'skip') : choices.delete(c.dataset.skip); recompute(); };
+    for (const b of $$('[data-rename]', out)) b.onclick = () => { renames.set(b.dataset.rename, b.dataset.to); check(); };
+    for (const b of $$('[data-unrename]', out)) b.onclick = () => { renames.delete(b.dataset.unrename); check(); };
+    const fixAll = $('#fix-all');
+    if (fixAll) fixAll.onclick = () => { for (const r of rows) if (r.suggest?.length) renames.set(r.key, r.suggest[0]); check(); };
     const all = $('#multi-all');
     if (all) all.onchange = () => { if (!all.value) return; for (const r of multi) if (r.options.includes(all.value)) choices.set(r.id, all.value); recompute(); };
   };
-  let items = [], ignored = {}, match = { sets_for: {}, names: {} };
-  const recompute = () => { rows = resolvePool(items, match, sets, choices); draw(); };
+  let items = [], ignored = {}, match = { sets_for: {}, names: {} }, allNames = null;
+  const renames = new Map();   // misspelt name key -> the real name the player picked
+  const recompute = () => {
+    rows = resolvePool(items, match, sets, choices);
+    for (const r of rows) if (!r.basic && !r.printed.length && allNames) r.suggest = suggestNames(r.name, allNames, 3);
+    draw();
+  };
   const check = async () => {
     const mine = ++run;
-    ({ items, ignored } = parsePool(sources(), sets));
+    ({ items, ignored } = parsePool(sources(), sets, renames));
     if (!items.length) { rows = []; out.innerHTML = ''; btn.disabled = true; return; }
     btn.disabled = true;
     const say = (t) => { if (mine === run) out.innerHTML = `<p class="muted">${esc(t)}</p>`; };
@@ -885,6 +902,9 @@ pages.pool = async (_, q) => {
       if (mine !== run) return;
       say('Matching cards to sets…');
       match = await api('POST', '/pool/match', { names: [...new Set(items.map((i) => i.name))] });
+      if (mine !== run) return;
+      // Card names from the open sets, for spelling suggestions (only needed when something wasn't found)
+      if (!allNames && items.some((i) => !BASICS.has(i.key) && !match.sets_for[i.key])) allNames = (await api('GET', '/sets/names')).map(([n]) => n);
       if (mine !== run) return;
       recompute();
     } catch (e) { if (mine === run) out.innerHTML = `<p class="form-error">${esc(e.message)}</p>`; }

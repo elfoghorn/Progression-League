@@ -1,7 +1,7 @@
 // Progression League — Cloudflare Worker API
 // Static frontend is served from /public via the ASSETS binding; everything under /api/* lands here.
 
-import { parseList, deckCards, tally, normName, countCards, BASICS } from '../public/js/cardlist.js';
+import { parseList, deckCards, tally, normName, countCards, BASICS, suggestNames } from '../public/js/cardlist.js';
 
 import { planCycle, podSizes, pairWeights, pairKey, cycleWindow, addDays, shuffle } from './pods.js';
 import { computeElo, computeStandings, START_ELO } from './ratings.js';
@@ -500,6 +500,13 @@ route('POST', '/api/sets/:code/cards', async ({ env, user, params }) => {
   return json({ code: set.code, done, cards: now.cards_loaded, page: now.cards_page });
 });
 
+// Every card name in the open sets (for spelling suggestions): [[name, "LEA,LEB"], ...]
+route('GET', '/api/sets/names', async ({ env }) => {
+  const rows = await all(env.DB, `SELECT MIN(c.name) AS name, group_concat(c.set_code) AS sets FROM set_cards c
+    JOIN sets s ON s.code = c.set_code AND s.released = 1 GROUP BY c.name_key`);
+  return json(rows.map(r => [r.name, r.sets]));
+});
+
 // Which sets printed each card: { sets_for: { key: [codes] }, names: { key: "Scryfall name" } }
 route('POST', '/api/pool/match', async ({ env, body }) => {
   const keys = [...new Set((Array.isArray(body.names) ? body.names : []).slice(0, 3000).map(n => normName(str(n, 150))).filter(Boolean))];
@@ -527,13 +534,21 @@ async function checkPools(env, entries, budget) {
       JOIN json_each(?) j ON s.set_code = json_extract(j.value, '$[0]') AND s.name_key = json_extract(j.value, '$[1]')`, JSON.stringify(pairs)))
     .map(r => r.set_code + '|' + r.name_key) : []);
   const at = new Date().toISOString();
-  return entries.map(e => ({
+  const out = entries.map(e => ({
     checked_at: at, set: e.set.code, total: countCards(e.cards), unique: e.tally.size, source: 'submission',
     ...(e.set.cards_loaded ? { not_found: [...e.tally].filter(([k]) => !BASICS.has(k) && !have.has(e.set.code + '|' + k)).map(([, v]) => v.name) }
       : { not_found: [], unchecked: true }),
   }));
+  // Spelling suggestions from the set's own card list, for the first few sets with problems
+  for (const c of out.filter(c => c.not_found.length).slice(0, 5)) {
+    const names = (await all(db, 'SELECT name FROM set_cards WHERE set_code = ?', c.set)).map(r => r.name);
+    c.suggest = {};
+    for (const n of c.not_found.slice(0, 20)) { const s = suggestNames(n, names, 1); if (s.length) c.suggest[n] = s[0]; }
+  }
+  return out;
 }
-const notInSet = (chk, set) => `${chk.not_found.length === 1 ? '1 card wasn\'t' : chk.not_found.length + ' cards weren\'t'} printed in ${set.name}: ${chk.not_found.slice(0, 15).join(', ')}${chk.not_found.length > 15 ? '…' : ''}`;
+const notInSet = (chk, set) => `${chk.not_found.length === 1 ? '1 card wasn\'t' : chk.not_found.length + ' cards weren\'t'} printed in ${set.name}: ${chk.not_found.slice(0, 15)
+  .map(n => chk.suggest?.[n] ? `${n} (did you mean ${chk.suggest[n]}?)` : n).join(', ')}${chk.not_found.length > 15 ? '…' : ''}`;
 
 // ---- pool submissions
 route('GET', '/api/pool', async ({ env, url }) => {

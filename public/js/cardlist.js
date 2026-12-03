@@ -87,3 +87,48 @@ export function deckCards(text) {
 export function countCards(cards) {
   return cards.reduce((n, c) => n + c.qty, 0);
 }
+
+// ---- spelling suggestions
+const fold = (s) => normName(s).replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
+
+/** Edit distance (with swapped neighbouring letters counting as one edit). Stops early once it passes max. */
+export function editDistance(a, b, max) {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev2 = null, prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, prev2[j - 2] + 1);
+      cur[j] = v;
+      if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > max) return max + 1;
+    prev2 = prev; prev = cur;
+  }
+  return prev[b.length];
+}
+
+/** The closest real card names to a misspelt one, best first. candidates: array of card names. */
+export function suggestNames(name, candidates, limit = 3) {
+  const q = fold(name);
+  if (q.length < 3) return [];
+  const max = q.length <= 5 ? 1 : q.length <= 10 ? 2 : 3;
+  const flatQ = q.replace(/ /g, ''), out = [], seen = new Set();
+  for (const c of candidates) {
+    const k = fold(c);
+    if (!k || seen.has(k)) continue;
+    let d = editDistance(q, k, max);
+    if (d > max) {
+      const flatK = k.replace(/ /g, '');
+      if (flatQ === flatK) d = 0;                                          // "Lordof the Pit"
+      else if (q.length >= 6 && k.startsWith(q)) d = max;                  // cut short: "Lightning Bo"
+      else if (Math.abs(flatQ.length - flatK.length) <= max && editDistance(flatQ, flatK, max) <= max) d = max;
+      else continue;
+    }
+    seen.add(k);
+    out.push({ name: c, d });
+  }
+  return out.sort((x, y) => x.d - y.d || x.name.length - y.name.length).slice(0, limit).map((x) => x.name);
+}
