@@ -9,9 +9,9 @@ The look is the "Binder": a collector's binder with divider tabs for each sectio
 - **Profiles:** each player has their win/loss record, current decks, previous (retired) decks, their card pool by set and their game history. Profile pictures are the art of any card the player picks.
 - **Decks:** upload a .txt from Moxfield, Archidekt or Draftmancer, or paste the list. Every upload is kept as a version, with a list of changes from the version before.
   - Decks show as card images grouped by type, or as a plain list.
-  - Every deck is checked against the owner's *verified* pool and the ban list. Cards that aren't in the pool or are banned get flagged.
+  - Every deck is checked against the owner's *verified* pool and the ban list. A deck with cards outside the pool, banned cards, the wrong card count or duplicates gets a red flag on its sleeve, in pods and in the console's **Decks with problems** list. Flags update when a pool is verified or a ban changes.
   - **Copy for Playgroup** puts a plain list on the clipboard to paste into Playgroup Live's deck import.
-- **Card pool submissions:** players upload the Draftmancer sealed export for each set. Organisers review it as card images.
+- **Card pool submissions:** players upload the Draftmancer sealed export for each set, or several sets at once with **Bulk upload** (one file per set, the set worked out from the file name). Organisers review it as card images.
   - **Check against Scryfall** confirms every card was actually printed in that set.
   - Organisers then verify or reject it with a note. Duplicate submissions for the same set get flagged.
 - **Games:** anyone in a game can log it (date, length, platform, table link, each player's deck, winner).
@@ -20,19 +20,33 @@ The look is the "Binder": a collector's binder with divider tabs for each sectio
 - **Weekly or fortnightly pods:** a four-player free-for-all draw for everyone who's playing that cycle.
   - On the first morning of each cycle, a scheduled job makes the pods and posts them to Discord if you've connected a webhook.
   - Players can mark **Sit this one out** for any upcoming cycle, or leave the weekly pods from their profile.
-  - Pairing avoids recent opponents. Turn order is random. You can also spread the top win rates across pods.
+  - Pairing always avoids recent opponents. On top of that, organisers choose: *levelled* (similar ELO ratings together), *Swiss* (similar season points together), or *balanced* (strong players spread out). Turn order is random.
   - When numbers don't divide by four, organisers choose between pods of 3 (everyone plays) and 4-player pods only, where the extras sit out in turn.
   - Organisers can preview a draw, make pods early, or remake them until the first result is in.
 - **One-off events:** organisers create an event, players join with a deck, and the app splits them into pods. Seeding options:
   - random, avoiding people who've already played each other
   - balanced, spreading the top win rates across pods
-  - Swiss, by wins in the event
   - knockout, where only pod winners go through
+- **Swiss tournaments:** pick the number of rounds (2–6) and whether the top 4 play a final.
+  - Round 1 is seeded by rating; later rounds group players on equal points. Pods are always four, and anyone left over gets a bye (bye points, never twice while others haven't had one; the lowest-ranked player gets it).
+  - Standings are points, then opponents' win rate, then wins, then rating.
+  - When the final's result is confirmed, its winner becomes champion and it's posted to Discord.
 - **Playgroup Live in each pod:** any pod member clicks **Create a game on Playgroup** and pastes the lobby link back. Everyone else then gets a **Join table** button. Any pod member reports the result from the pod card.
 - **Ban list:** it starts with the ante and culturally offensive cards from Appendix F. Organisers record each ban, unban and "lowest win rate picks a card" change with who chose it and the month.
   - The overview shows who's on ban duty (lowest win rate) and who chooses the next unban (highest).
 - **Sets:** all 207 sets from the progression spreadsheet, with booster counts and the league blocks (Starter, Release 1–3). Organisers tick a set as *open* to let players submit pools for it.
-- **Organiser page:** the pool verification queue, games needing attention, player roles and password resets, and a JSON backup download.
+- **Organiser console** (the *Console* tab, organisers only):
+  - **To do:** declare winners for pods with no result (they count straight away), confirm pending or disputed results, and verify card pools.
+  - **Pods & games:** weekly pod settings, preview/make/remake pods, and log games.
+  - **Events:** create events, declare a champion (posted to Discord) and finish events.
+  - **Releases:** open or close a whole release block in one click (announced on Discord), change opening months, and create new releases from the next sets.
+  - **Bans:** who's on ban/unban duty, record bans, unbans and picks.
+  - **Players:** roles, password resets and the weekly-pods switch, plus a JSON backup.
+  - **Activity:** the audit log.
+- **Seasons:** each release is a season. Opening a release for the first time ends the current season (games played that day still count), crowns its points leader unless an organiser picked a champion, and starts the next season the following day. Points reset; ratings carry on.
+  - Points default to win 3, draw (nobody won) 1, bye 1, editable in the console's **Seasons** tab, which also renames seasons, sets champions and can start a season by hand.
+- **Ratings:** a multiplayer ELO everyone starts at 1500. The winner of a pod beats each other player; the others draw with each other. It carries across seasons and is what keeps levelled pods even.
+- **Leaderboard** on the front page: this season's points table (top three as sleeved cards) with byes, opponents' win rate and rating, last season's champion, and an *All-time rating* tab.
 
 ## How it's deployed
 

@@ -148,6 +148,16 @@ textarea { min-height: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, 
 .mtg-text a { color: var(--ink); }
 a.mtg-card:hover .mtg-bar { filter: brightness(1.05); }
 
+/* ---- leaderboard podium */
+.podium { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; max-width: 640px; }
+.podium .sleeve:first-child .mtg-card { outline: 3px solid var(--gold); outline-offset: 3px; }
+
+/* ---- deck legality flags */
+.sleeve.flagged { box-shadow: inset 0 0 0 2px var(--loss); }
+.mtg-flag { background: var(--loss); color: #ffffff; border-radius: 3px; padding: 4px 7px; font-size: .72rem; font-weight: 700; line-height: 1.3; }
+.flag-chip { display: inline-block; background: #f6c9c3; color: #7a1610; font-size: .78rem; font-weight: 700; padding: .1rem .6rem; border-radius: 999px; }
+.flag-chip.small { font-size: .7rem; padding: 0 .45rem; }
+
 /* ---- pod pockets */
 .pod-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: .9rem; margin-bottom: 1rem; }
 .pod { background: var(--sleeve); border-radius: var(--radius); box-shadow: inset 0 0 0 1px var(--line); padding: .9rem 1rem; }
@@ -197,6 +207,7 @@ a.mtg-card:hover .mtg-bar { filter: brightness(1.05); }
 .tabs { display: flex; gap: .3rem; border-bottom: 1px solid var(--line); margin-bottom: 1.2rem; flex-wrap: wrap; }
 .tabs button { background: none; border: none; border-bottom: 3px solid transparent; border-radius: 0; color: var(--muted); padding: .5rem .8rem; min-height: 0; }
 .tabs button[aria-selected=true] { color: var(--ink); border-bottom-color: var(--accent); }
+.tabs .badge-count { background: var(--accent); }
 
 /* ---- game rows */
 .game { padding: .7rem 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 6.5rem 1fr auto; gap: .8rem; align-items: start; }
@@ -239,3 +250,6 @@ a.mtg-card:hover .mtg-bar { filter: brightness(1.05); }
   #card-peek { display: none !important; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* ---- version line */
+.site-foot { max-width: 1200px; margin: 0 auto; padding: 1rem 1.5rem 2rem; color: #9aa3b5; font-size: .78rem; }

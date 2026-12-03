@@ -179,3 +179,4 @@ sequenceDiagram
 | [008](adr/008-pairing-optimiser.md) | Recency-weighted repeat-opponent minimisation with bounded local search |
 | [009](adr/009-playgroup-links.md) | Playgroup Live integration by shared lobby links |
 | [010](adr/010-github-actions-deploy.md) | Deploy from GitHub Actions (superseded by Workers Builds; Actions now runs tests) |
+| [011](adr/011-seasons-swiss-elo.md) | Seasons as date ranges, points that reset, ELO that carries over, Swiss with byes |

@@ -186,6 +186,14 @@ function gameRow(g) {
   </div>`;
 }
 
+// Deck legality flag: cards outside the owner's verified pool, banned cards, wrong size, duplicates
+function flagText(f) {
+  if (!f || f.legal) return '';
+  return [f.missing && `${f.missing} not in pool`, f.banned && `${f.banned} banned`, !f.size_ok && `${f.total} cards`, f.singleton && `${f.singleton} duplicated`].filter(Boolean).join(', ');
+}
+const flagTitle = (f) => f ? [...(f.banned_names || []).map((n) => 'Banned: ' + n), ...(f.missing_names || []).map((n) => 'Not in pool: ' + n)].join('\n') : '';
+const flagChip = (f, small = false) => flagText(f) ? html`<span class="flag-chip ${small ? 'small' : ''}" title="${flagTitle(f)}">${flagText(f)}</span>` : '';
+
 // A sleeved card: the Binder's building block. x = { display_name, commander, partner, deck_id, deck_name, games, wins }
 function sleeve(x, { seat = null, me = false, title = null, href = null, text = null, cls = '' } = {}) {
   const cmd = x.commander || '';
@@ -193,10 +201,11 @@ function sleeve(x, { seat = null, me = false, title = null, href = null, text = 
   const inner = html`<div class="mtg-bar" ${fr}><span>${title ?? x.display_name}</span>${seat ? html`<span>${seat}</span>` : ''}</div>
     <div class="mtg-art" ${cmd ? raw(`data-art="${esc(cmd)}"`) : ''}>${cmd ? '' : 'No deck chosen'}</div>
     <div class="mtg-bar type" ${fr}><span>${cmd || 'No commander yet'}${x.partner ? ' + ' + x.partner : ''}</span></div>
-    <div class="mtg-text">${text ?? html`${x.deck_id ? html`<a href="#/deck/${x.deck_id}">${x.deck_name}</a>` : 'No deck yet'}<br><b>${x.games ? `${x.wins}–${x.games - x.wins}` : 'No games yet'}</b>`}</div>`;
+    <div class="mtg-text">${text ?? html`${x.deck_id ? html`<a href="#/deck/${x.deck_id}">${x.deck_name}</a>` : 'No deck yet'}<br><b>${x.games ? `${x.wins}–${x.games - x.wins}` : 'No games yet'}</b>`}</div>
+    ${flagText(x.flags) ? html`<div class="mtg-flag" title="${flagTitle(x.flags)}">Not legal: ${flagText(x.flags)}</div>` : ''}`;
   return href
-    ? html`<div class="sleeve ${me ? 'me' : ''} ${cls}"><a class="mtg-card" href="${href}">${inner}</a></div>`
-    : html`<div class="sleeve ${me ? 'me' : ''} ${cls}"><div class="mtg-card">${inner}</div></div>`;
+    ? html`<div class="sleeve ${me ? 'me' : ''} ${flagText(x.flags) ? 'flagged' : ''} ${cls}"><a class="mtg-card" href="${href}">${inner}</a></div>`
+    : html`<div class="sleeve ${me ? 'me' : ''} ${flagText(x.flags) ? 'flagged' : ''} ${cls}"><div class="mtg-card">${inner}</div></div>`;
 }
 
 function deckTile(d) {
@@ -216,7 +225,7 @@ async function loadMe() {
 function renderNav(path) {
   const links = [['/', 'Overview'], ['/pods', 'Pods'], ['/players', 'Players'], ['/decks', 'Decks'], ['/games', 'Games'], ['/events', 'Events'], ['/bans', 'Bans'], ['/sets', 'Sets']];
   if (state.user) links.splice(4, 0, ['/pool', 'My pool']);
-  if (isAdmin()) links.push(['/admin', 'Organiser']);
+  if (isAdmin()) links.push(['/admin', 'Console']);
   const active = (p) => (p === '/' ? path === '/' : path.startsWith(p)) ? 'active' : '';
   const tab = { '/': '#d3d8e0', '/pods': '#8fc6a5', '/players': '#c7b5e8', '/decks': '#f2c94c', '/pool': '#9fd3dd', '/games': '#f5b97a', '/events': '#a9b8f0', '/bans': '#f08f7a', '/sets': '#d6c7a1', '/admin': '#b8bec9' };
   $('#nav').innerHTML = String(html`${links.map(([p, l]) => html`<a href="#${p}" class="tab ${active(p)}" style="background:${tab[p]}" ${active(p) ? raw('aria-current="page"') : ''}>${l}</a>`)}
@@ -234,7 +243,7 @@ const pages = {};
 
 // ---------- overview
 pages.dashboard = async () => {
-  const [d, cyc] = await Promise.all([api('GET', '/dashboard'), api('GET', '/cycles').catch(() => null)]); state.dash = d;
+  const [d, cyc, se] = await Promise.all([api('GET', '/dashboard'), api('GET', '/cycles').catch(() => null), api('GET', '/seasons').catch(() => null)]); state.dash = d;
   const open = d.sets.filter((s) => s.released);
   const year = open.length ? Math.max(...open.map((s) => +s.release_date.slice(0, 4))) : 1993;
   const blocks = [...new Set(d.sets.map((s) => s.league_block))];
@@ -272,16 +281,10 @@ pages.dashboard = async () => {
         ${m.to_confirm.map((id) => html`<a class="btn small" href="#/game/${id}">Game ${id}</a> `)}</p>` : ''}
     </section>` : ''}
 
+    ${se ? seasonBoard(se, d) : leaderboard(d)}
+
     <div class="grid two">
       <div>
-        <section class="section">
-          <div class="head-row"><h2>Win rates</h2><a href="#/players">All players</a></div>
-          ${d.leaderboard.length ? html`<div class="table-wrap"><table>
-            <thead><tr><th>#</th><th>Player</th><th class="num">W–L</th><th class="num">Win rate</th><th></th></tr></thead>
-            <tbody>${d.leaderboard.map((s, i) => html`<tr><td>${i + 1}</td><td>${who(s)}</td><td class="num">${wl(s)}</td><td class="num">${pct(s.winrate)}</td><td style="width:22%">${bar(s.winrate)}</td></tr>`)}</tbody>
-          </table></div>${d.unranked ? html`<small>${plural(d.unranked, 'player')} with fewer than ${d.min_games} confirmed games ${d.unranked === 1 ? "isn't" : "aren't"} ranked yet.</small>` : ''}`
-          : empty(`Nobody has ${d.min_games} confirmed games yet. Rankings appear once they do.`)}
-        </section>
         <section class="section">
           <div class="head-row"><h2>Recent games</h2><a href="#/games/new" class="btn small">Log a game</a></div>
           ${d.recent.length ? html`<div class="panel">${d.recent.map(gameRow)}</div>` : empty('No games logged yet.')}
@@ -313,7 +316,65 @@ pages.dashboard = async () => {
       </div>
     </div>`);
   hydrate(); wirePods(main);
+  for (const b of $$('[data-board]')) b.onclick = () => {
+    for (const x of $$('[data-board]')) x.setAttribute('aria-selected', x === b);
+    for (const p of $$('[data-boardpanel]')) p.hidden = p.dataset.boardpanel !== b.dataset.board;
+  };
 };
+
+// The front-page season standings: points reset each season; ELO carries over and is shown alongside
+function seasonBoard(se, d) {
+  const rows = se.standings.filter((r) => r.games + r.byes > 0), low = d.lowest?.id, high = d.highest?.id;
+  const cur = se.current, last = se.seasons.find((x) => x.ends_on && x.champion_name);
+  const tag = (s) => s.id === high ? html`<span class="pill current">Picks the unban</span>` : s.id === low ? html`<span class="pill rejected">Ban duty</span>` : '';
+  const P = se.points;
+  return html`<section class="section" id="standings">
+    <div class="head-row"><div><h2 style="margin:0">${cur ? cur.name : 'Leaderboard'}</h2>
+      <small class="muted">${cur ? `Since ${dateFmt(cur.starts_on)}. ` : ''}Win ${P.win} pts, draw ${P.draw}, bye ${P.bye}. Ties go to opponents' win rate.</small></div>
+      <div class="tabs" role="tablist" style="margin:0;border:none"><button role="tab" aria-selected="true" data-board="season">This season</button><button role="tab" aria-selected="false" data-board="elo">All-time rating</button></div></div>
+    ${last ? html`<p class="muted" style="margin-top:-.4rem"><small>${last.name} champion: <b>${last.champion_name}</b></small></p>` : ''}
+    <div data-boardpanel="season">
+    ${rows.length ? html`
+      <div class="podium">${rows.slice(0, 3).map((s, i) => sleeve(s, {
+        seat: ['1st', '2nd', '3rd'][i], href: `#/player/${s.id}`, me: isMe(s.id),
+        text: html`<b>${s.points} pts</b> · ${s.wins}–${s.losses}${s.draws ? '–' + s.draws : ''}<br>Rating ${s.elo}`,
+      }))}</div>
+      <div class="panel table-wrap" style="margin-top:1rem"><table>
+        <thead><tr><th>#</th><th>Player</th><th>Commander</th><th class="num">Pts</th><th class="num">W–L–D</th><th class="num">Byes</th><th class="num" title="Opponents' win rate">Opp.</th><th class="num" title="ELO rating, carries across seasons">Rating</th><th></th></tr></thead>
+        <tbody>${rows.map((s) => html`<tr ${isMe(s.id) ? raw('style="background:#e9eefb"') : ''}>
+          <td><b>${s.rank}</b></td><td>${who(s)}</td><td><small>${s.commander || '—'}</small></td><td class="num"><b>${s.points}</b></td>
+          <td class="num">${s.wins}–${s.losses}–${s.draws}</td><td class="num">${s.byes}</td><td class="num">${pct(s.omw)}</td><td class="num">${s.elo}</td><td>${tag(s)}</td></tr>`)}</tbody>
+      </table></div>` : empty('No confirmed results this season yet. The table fills in as games are confirmed.')}
+    </div>
+    <div data-boardpanel="elo" hidden>
+      <p class="muted"><small>Everyone starts at 1500. Beating stronger players moves you further. It carries across seasons and is used to level up pods.</small></p>
+      <div class="panel table-wrap"><table><thead><tr><th>#</th><th>Player</th><th class="num">Rating</th></tr></thead>
+        <tbody>${se.ratings.map((r, i) => html`<tr><td>${i + 1}</td><td>${who(r)}</td><td class="num"><b>${r.elo}</b>${r.rated ? '' : html` <small class="muted">no games yet</small>`}</td></tr>`)}</tbody></table></div>
+    </div>
+  </section>`;
+}
+
+// The front-page leaderboard: top three as sleeved cards (their current commander), then the full table
+function leaderboard(d) {
+  const rows = d.leaderboard, low = d.lowest?.id, high = d.highest?.id;
+  const tag = (s) => s.id === high ? html`<span class="pill current">Picks the unban</span>` : s.id === low ? html`<span class="pill rejected">Ban duty</span>` : '';
+  return html`<section class="section">
+    <div class="head-row"><h2>Leaderboard</h2><span class="muted">Win rate from confirmed games. ${d.min_games}+ games to be ranked.</span></div>
+    ${rows.length ? html`
+      <div class="podium">${rows.slice(0, 3).map((s, i) => sleeve(s, {
+        seat: ['1st', '2nd', '3rd'][i], href: `#/player/${s.id}`, me: isMe(s.id),
+        text: html`<b>${pct(s.winrate)}</b> win rate<br>${s.wins}–${s.losses} from ${plural(s.games, 'game')}`,
+      }))}</div>
+      <div class="panel table-wrap" style="margin-top:1rem"><table>
+        <thead><tr><th>#</th><th>Player</th><th>Commander</th><th class="num">Games</th><th class="num">W–L</th><th class="num">Win rate</th><th style="width:18%"></th><th></th></tr></thead>
+        <tbody>${rows.map((s, i) => html`<tr ${isMe(s.id) ? raw('style="background:#e9eefb"') : ''}>
+          <td><b>${i + 1}</b></td><td>${who(s)}</td><td><small>${s.commander || '—'}</small></td><td class="num">${s.games}</td>
+          <td class="num">${wl(s)}</td><td class="num"><b>${pct(s.winrate)}</b></td><td>${bar(s.winrate)}</td><td>${tag(s)}</td></tr>`)}</tbody>
+      </table></div>`
+      : empty(`Nobody has ${d.min_games} confirmed games yet. The leaderboard fills in as results are confirmed.`)}
+    ${d.unranked_players.length ? html`<p class="muted" style="margin-top:.6rem"><small>Not ranked yet: ${d.unranked_players.map((p) => `${p.display_name} (${plural(p.games, 'game')})`).join(', ')}</small></p>` : ''}
+  </section>`;
+}
 
 // ---------- players
 pages.players = async () => {
@@ -581,35 +642,128 @@ pages.deckForm = async ({ id }) => {
 };
 
 // ---------- card pool
-pages.pool = async () => {
+// Bulk pool upload helpers: work out each card's set from its "(SET)" code, else from the file name
+const squash = (x) => String(x || '').toLowerCase().replace(/\s*\(.*\)/, '').replace(/[^a-z0-9]/g, '');
+function setFromFilename(fname, sets) {
+  const base = fname.replace(/\.[^.]+$/, '');
+  const tokens = base.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return sets.find((s) => tokens.includes(s.code.toLowerCase()))
+    || sets.find((s) => squash(s.name) === squash(base))
+    || [...sets].sort((x, y) => squash(y.name).length - squash(x.name).length).find((s) => squash(s.name).length > 3 && squash(base).includes(squash(s.name)))
+    || null;
+}
+function planBulk(sources, sets, overrides) {
+  const byCode = new Map(sets.map((s) => [s.code, s]));
+  const groups = new Map(), loose = [];
+  for (const src of sources) {
+    const guess = overrides[src.name] ? byCode.get(overrides[src.name]) : setFromFilename(src.name, sets);
+    let noCode = 0;
+    for (const c of parseList(src.text).cards) {
+      const code = c.set && byCode.has(c.set) ? c.set : c.set ? c.set : guess?.code;
+      if (!code) { noCode += c.qty; continue; }
+      if (!groups.has(code)) groups.set(code, { code, set: byCode.get(code), cards: [], files: new Set() });
+      const g = groups.get(code); g.cards.push({ ...c, set: code }); g.files.add(src.name);
+    }
+    if (noCode) loose.push({ name: src.name, count: noCode });
+  }
+  const rows = [...groups.values()].map((g) => ({ ...g, count: countCards(g.cards), text: g.cards.map((c) => `${c.qty} ${c.name} (${c.set})`).join('\n') }))
+    .sort((x, y) => (x.set?.sort_order ?? 1e6) - (y.set?.sort_order ?? 1e6));
+  return { rows, loose };
+}
+
+pages.pool = async (_, q) => {
   if (!state.user) return needLogin();
   const [me, sets, users] = await Promise.all([api('GET', '/users/' + state.user.id), api('GET', '/sets'), isAdmin() ? api('GET', '/users') : []]);
   const open = sets.filter((s) => s.released || isAdmin());
   const done = new Set(me.pool.filter((p) => p.status !== 'rejected').map((p) => p.set_code));
+  const mode = q.get('mode') === 'one' ? 'one' : 'bulk';
+  const forWho = isAdmin() ? html`<div class="field"><label for="for-who">Submitting for</label><select id="for-who" name="user_id"><option value="">Me</option>${users.map((u) => html`<option value="${u.id}">${u.display_name}</option>`)}</select></div>` : '';
   main.innerHTML = String(html`<h1>My card pool</h1>
     <div class="grid two">
-      <form class="panel" id="pool-form">
-        <h2>Submit a set</h2>
-        <p class="muted">Open one set at a time in Draftmancer's Sealed mode with the number of boosters shown, export the .txt and upload it here. An organiser checks it, then the cards count as yours.</p>
-        ${isAdmin() ? html`<div class="field"><label>Submitting for</label><select name="user_id"><option value="">Me</option>${users.map((u) => html`<option value="${u.id}">${u.display_name}</option>`)}</select></div>` : ''}
-        <div class="field"><label>Set</label><select name="set_code" required><option value="">Choose a set…</option>
-          ${[...new Set(open.map((s) => s.league_block || 'Not scheduled'))].map((b) => html`<optgroup label="${b}">${open.filter((s) => (s.league_block || 'Not scheduled') === b).map((s) => html`<option value="${s.code}">${s.name} (${s.code}) — ${s.boosters ?? '?'} boosters${done.has(s.code) ? ' — already submitted' : ''}</option>`)}</optgroup>`)}
-        </select></div>
-        <div class="field"><label>Card list</label><input type="file" accept=".txt,text/plain" id="file" style="margin-bottom:.5rem"><textarea name="raw_text" required placeholder="Paste the Draftmancer export here"></textarea></div>
-        <p id="count" class="muted"></p>
-        <p class="form-error"></p><button class="primary" type="submit">Submit for verification</button>
-      </form>
+      <div>
+        <div class="tabs" role="tablist">
+          <button role="tab" aria-selected="${mode === 'bulk'}" data-mode="bulk">Several sets at once</button>
+          <button role="tab" aria-selected="${mode === 'one'}" data-mode="one">One set</button>
+        </div>
+        ${mode === 'bulk' ? html`<form class="panel" id="bulk-form">
+          <p style="margin-top:0">Pick all your Draftmancer exports at once, one .txt per set, or paste one long list. Each card's set is worked out from its set code, like <code>(LEA)</code>, or from the file name. Check the table, then submit them all.</p>
+          ${forWho}
+          <div class="field"><label for="bulk-files">Files</label><input id="bulk-files" type="file" accept=".txt,text/plain" multiple></div>
+          <div class="field"><label for="bulk-paste">Or paste a list <span class="hint">— cards need their set code, e.g. 1 Juggernaut (ATQ) 59</span></label>
+            <textarea id="bulk-paste" style="min-height:140px" placeholder="1 Lord of the Pit (LEA) 116&#10;1 Juggernaut (ATQ) 59&#10;1 Erhnam Djinn (ARN) 48"></textarea></div>
+          <div id="bulk-preview"></div>
+          <p class="form-error"></p>
+          <button class="primary" type="submit" id="bulk-submit" disabled>Submit all</button>
+        </form>` : html`<form class="panel" id="pool-form">
+          <p style="margin-top:0" class="muted">Open one set at a time in Draftmancer's Sealed mode with the number of boosters shown, export the .txt and upload it here. An organiser checks it, then the cards count as yours.</p>
+          ${forWho}
+          <div class="field"><label for="one-set">Set</label><select id="one-set" name="set_code" required><option value="">Choose a set…</option>
+            ${[...new Set(open.map((s) => s.league_block || 'Not scheduled'))].map((b) => html`<optgroup label="${b}">${open.filter((s) => (s.league_block || 'Not scheduled') === b).map((s) => html`<option value="${s.code}">${s.name} (${s.code}) — ${s.boosters ?? '?'} boosters${done.has(s.code) ? ' — already submitted' : ''}</option>`)}</optgroup>`)}
+          </select></div>
+          <div class="field"><label for="file">Card list</label><input type="file" accept=".txt,text/plain" id="file" style="margin-bottom:.5rem"><textarea name="raw_text" required placeholder="Paste the Draftmancer export here" aria-label="Card list"></textarea></div>
+          <p id="count" class="muted"></p>
+          <p class="form-error"></p><button class="primary" type="submit">Submit for verification</button>
+        </form>`}
+      </div>
       <div>
         <h2>Submitted</h2>
-        ${me.pool.length ? html`<div class="panel">${me.pool.map((p) => html`<p class="row" style="justify-content:space-between"><span><a href="#/pool/${p.id}"><b>${p.set_name}</b></a> <small>${p.card_count} cards, ${dateFmt(p.created_at)}</small></span>${statusPill(p.status)}</p>`)}</div>`
-          : empty('Nothing yet. Start with the first set on the list.')}
+        ${me.pool.length ? html`<div class="panel">${me.pool.map((p) => html`<p class="row" style="justify-content:space-between"><span><a href="#/pool/${p.id}"><b>${p.set_name}</b></a> <small>${plural(p.card_count, 'card')}, ${dateFmt(p.created_at)}</small></span>${statusPill(p.status)}</p>`)}</div>`
+          : empty('Nothing yet. Start with the first sets on the list.')}
         <p style="margin-top:1rem"><small>Sets still to submit: ${sets.filter((s) => s.released && !done.has(s.code)).map((s) => s.code).join(', ') || 'none — you are up to date'}</small></p>
       </div>
     </div>`);
-  const ta = $('[name=raw_text]');
-  readFileInto($('#file'), ta);
-  ta.addEventListener('input', () => { const n = countCards(parseList(ta.value).cards); $('#count').textContent = n ? `${n} cards found` : ''; });
-  onSubmit($('#pool-form'), async (f) => { const r = await api('POST', '/pool', f); toast('Submitted for verification'); location.hash = '#/pool/' + r.id; });
+  for (const b of $$('[data-mode]')) b.onclick = () => (location.hash = '#/pool' + (b.dataset.mode === 'one' ? '?mode=one' : ''));
+
+  if (mode === 'one') {
+    const ta = $('[name=raw_text]');
+    readFileInto($('#file'), ta);
+    ta.addEventListener('input', () => { const n = countCards(parseList(ta.value).cards); $('#count').textContent = n ? `${n} cards found` : ''; });
+    onSubmit($('#pool-form'), async (f) => { const r = await api('POST', '/pool', f); toast('Submitted for verification'); location.hash = '#/pool/' + r.id; });
+    return;
+  }
+
+  // ---- bulk
+  let files = [], plan = { rows: [], loose: [] };
+  const overrides = {}, skip = new Set();
+  const sourcesNow = () => [...files, ...($('#bulk-paste').value.trim() ? [{ name: 'Pasted list', text: $('#bulk-paste').value }] : [])];
+  const problem = (r) => !r.set ? `${r.code} isn't a league set` : (!r.set.released && !isAdmin()) ? `${r.set.name} isn't open yet` : '';
+  const render = () => {
+    plan = planBulk(sourcesNow(), sets, overrides);
+    const ready = plan.rows.filter((r) => !problem(r) && !skip.has(r.code));
+    $('#bulk-preview').innerHTML = String(plan.rows.length || plan.loose.length ? html`
+      ${plan.rows.length ? html`<div class="table-wrap" style="margin-bottom:1rem"><table>
+        <thead><tr><th>Submit</th><th>Set</th><th class="num">Cards</th><th>From</th><th>Notes</th></tr></thead>
+        <tbody>${plan.rows.map((r) => { const bad = problem(r); return html`<tr>
+          <td><input type="checkbox" data-row="${r.code}" ${bad ? 'disabled' : skip.has(r.code) ? '' : 'checked'} aria-label="Submit ${r.set?.name || r.code}"></td>
+          <td><b>${r.set?.name || r.code}</b> <small class="muted">${r.code}</small>${r.set?.boosters ? html`<br><small class="muted">${r.set.boosters} boosters</small>` : ''}</td>
+          <td class="num">${r.count}</td>
+          <td><small>${[...r.files].join(', ')}</small></td>
+          <td>${bad ? html`<span class="pill rejected">${bad}</span>` : ''}
+            ${done.has(r.code) ? html`<span class="pill pending">Already submitted — this adds another</span>` : ''}
+            ${r.files.size > 1 ? html`<span class="pill">Combined from ${r.files.size} files</span>` : ''}</td></tr>`; })}</tbody></table></div>` : ''}
+      ${plan.loose.map((l) => html`<div class="panel alert row" style="margin-bottom:.8rem">
+        <span style="flex:1"><b>${plural(l.count, 'card')}</b> in <b>${l.name}</b> have no set code, and the file name doesn't say which set.</span>
+        <label for="ov-${l.name}" style="margin:0">Set</label>
+        <select id="ov-${l.name}" data-override="${l.name}" style="width:auto"><option value="">Choose…</option>${open.map((s) => html`<option value="${s.code}">${s.name} (${s.code})</option>`)}</select></div>`)}
+      <p class="muted"><b>${plural(ready.length, 'set')}</b> ready, ${plural(ready.reduce((n, r) => n + r.count, 0), 'card')} in total.</p>`
+      : '');
+    $('#bulk-submit').disabled = !ready.length;
+    $('#bulk-submit').textContent = ready.length ? `Submit ${plural(ready.length, 'set')}` : 'Submit all';
+    for (const c of $$('[data-row]')) c.onchange = () => { c.checked ? skip.delete(c.dataset.row) : skip.add(c.dataset.row); render(); };
+    for (const sel of $$('[data-override]')) sel.onchange = () => { if (sel.value) { overrides[sel.dataset.override] = sel.value; render(); } };
+  };
+  $('#bulk-files').addEventListener('change', async (e) => {
+    files = await Promise.all([...e.target.files].map(async (f) => ({ name: f.name, text: await f.text() })));
+    render();
+  });
+  let t; $('#bulk-paste').addEventListener('input', () => { clearTimeout(t); t = setTimeout(render, 300); });
+  onSubmit($('#bulk-form'), async (f) => {
+    const ready = plan.rows.filter((r) => !problem(r) && !skip.has(r.code));
+    if (!ready.length) throw new Error('Nothing ready to submit');
+    if (plan.loose.length && !confirm(`${plural(plan.loose.reduce((n, l) => n + l.count, 0), 'card')} without a set will be left out. Submit the rest?`)) return;
+    const r = await api('POST', '/pool/bulk', { user_id: f.user_id || undefined, submissions: ready.map((x) => ({ set_code: x.code, raw_text: x.text })) });
+    toast(`${plural(r.created.length, 'set')} submitted for verification`); route();
+  });
 };
 
 pages.poolView = async ({ id }) => {
@@ -782,8 +936,9 @@ pages.events = async () => {
 
 const SEEDING = {
   random: 'Random, avoiding repeat opponents where possible',
-  balanced: 'Balanced — spread the highest win rates across pods',
-  swiss: 'Swiss — group players on the same number of wins in this event',
+  level: 'Levelled — players of similar rating together',
+  balanced: 'Balanced — spread the strongest players across pods',
+  swiss: 'Swiss — group players on the same points in this event',
   winners: 'Knockout — only the last round\'s pod winners play',
 };
 
@@ -794,26 +949,38 @@ pages.event = async ({ id }) => {
   const entered = d.entrants.find((x) => isMe(x.user_id) && !x.dropped);
   const lastRound = d.rounds[d.rounds.length - 1];
   const canNext = !lastRound || lastRound.pods.every((p) => p.game_id);
+  const swissDone = d.rounds.filter((r) => r.seeding === 'swiss').length;
+  const hasFinal = d.rounds.some((r) => r.seeding === 'final');
+  const swissNext = !e.swiss ? '' : hasFinal ? '' : swissDone < e.rounds_planned ? `Make Swiss round ${swissDone + 1} of ${e.rounds_planned}` : e.top_cut ? 'Make the final (top 4)' : '';
   main.innerHTML = String(html`
-    <div class="head-row"><div><h1>${e.name}</h1><div class="row">${statusPill(e.status)}<span class="muted">${e.format === 'knockout' ? 'Knockout' : 'Pod rounds'}${e.starts_at ? ', ' + dateFmt(e.starts_at) : ''}</span></div></div></div>
+    <div class="head-row"><div><h1>${e.name}</h1><div class="row">${statusPill(e.status)}<span class="muted">${e.swiss ? `Swiss tournament, ${swissDone} of ${e.rounds_planned} rounds${e.top_cut ? ' then a top-4 final' : ''}` : e.format === 'knockout' ? 'Knockout' : 'Pod rounds'}${e.starts_at ? ', ' + dateFmt(e.starts_at) : ''}</span></div></div></div>
     ${e.notes ? html`<p>${e.notes}</p>` : ''}
+    ${e.winner_name ? html`<div class="collection section"><b>Champion: ${e.winner_name}</b>${e.winner_note ? html`<p>${e.winner_note}</p>` : ''}</div>` : ''}
+    ${isAdmin() ? html`<form class="row section" id="champion-form"><label for="champ" style="margin:0">Champion</label>
+      <select id="champ" name="winner_id" style="width:auto"><option value="">No champion yet</option>${d.entrants.map((x) => html`<option value="${x.user_id}" ${e.winner_id === x.user_id ? 'selected' : ''}>${x.display_name}</option>`)}</select>
+      <input name="winner_note" placeholder="A line about the win (optional)" value="${e.winner_note || ''}" style="flex:1;min-width:200px">
+      <button class="small primary" type="submit">Declare champion</button><p class="form-error"></p></form>` : ''}
     ${isAdmin() ? html`<div class="panel section"><form id="round-form" class="row" style="align-items:flex-end">
-        <div style="flex:1;min-width:260px"><label>Make round ${(lastRound?.round_no || 0) + 1} pods</label><select name="seeding">
+        ${e.swiss ? html`<div style="flex:1;min-width:260px"><b>${swissNext || (hasFinal ? 'The final is set' : 'All Swiss rounds played')}</b><br>
+          <small class="muted">${hasFinal ? 'Its winner becomes champion when the result is confirmed.' : swissNext.startsWith('Make Swiss') ? 'Pods of four on matching points (ratings seed round 1). The lowest-ranked player without a bye sits out.' : 'Declare the leader on points as champion above.'}</small></div>
+          <button class="primary" type="submit" ${canNext && swissNext ? '' : 'disabled'}>${swissNext.startsWith('Make the final') ? 'Make the final' : 'Make pods'}</button>`
+        : html`<div style="flex:1;min-width:260px"><label>Make round ${(lastRound?.round_no || 0) + 1} pods</label><select name="seeding">
           ${Object.entries(SEEDING).filter(([k]) => k !== 'winners' || lastRound).map(([k, l]) => html`<option value="${k}" ${(e.format === 'knockout' && lastRound ? k === 'winners' : k === 'random') ? 'selected' : ''}>${l}</option>`)}</select></div>
-        <button class="primary" type="submit" ${canNext ? '' : 'disabled'}>Make pods</button>
+        <button class="primary" type="submit" ${canNext ? '' : 'disabled'}>Make pods</button>`}
         ${lastRound ? html`<button type="button" id="undo-round" class="danger">Remove round ${lastRound.round_no}</button>` : ''}
         <select id="ev-status" style="width:auto" aria-label="Event status">${['open', 'running', 'finished'].map((s) => html`<option ${s === e.status ? 'selected' : ''}>${s}</option>`)}</select>
         <button type="button" id="del-ev" class="danger">Delete event</button>
       </form>${canNext ? '' : html`<p class="muted" style="margin:.6rem 0 0">Every pod in round ${lastRound.round_no} needs a result before the next round.</p>`}<p class="form-error"></p></div>` : ''}
 
     <section class="section"><h2>Rounds</h2>
-      ${d.rounds.length ? html`<div class="bracket">${d.rounds.map((r) => html`<div class="round"><h3>Round ${r.round_no} <small>${r.seeding}</small></h3>${r.pods.map((p) => podCard(p, e.status === 'finished'))}</div>`)}</div>`
+      ${d.rounds.length ? html`<div class="bracket">${d.rounds.map((r) => html`<div class="round"><h3>${r.seeding === 'final' ? 'Final' : `Round ${r.round_no}`} <small>${r.seeding === 'final' ? 'top 4' : r.seeding}</small></h3>${r.pods.map((p) => podCard(p, e.status === 'finished'))}
+        ${r.byes?.length ? html`<p class="muted"><small>Bye: ${r.byes.map((b) => b.display_name).join(', ')}</small></p>` : ''}</div>`)}</div>`
         : empty(isAdmin() ? 'No rounds yet. Choose how to seed round 1 above and make the pods.' : 'Pods will appear here once an organiser makes them.')}
     </section>
 
     <div class="grid halves">
-      <section class="panel"><h2>Standings</h2>${d.standings.some((s) => s.played) ? html`<table><thead><tr><th>Player</th><th class="num">Played</th><th class="num">Wins</th></tr></thead><tbody>
-        ${d.standings.map((s) => html`<tr><td>${s.display_name}</td><td class="num">${s.played}</td><td class="num">${s.wins}</td></tr>`)}</tbody></table>` : html`<p class="muted">No results yet.</p>`}</section>
+      <section class="panel"><h2>Standings</h2>${d.standings.some((s) => s.played || s.byes) ? html`<div class="table-wrap"><table><thead><tr><th>#</th><th>Player</th><th class="num">Pts</th><th class="num">W–L–D</th><th class="num">Byes</th><th class="num" title="Opponents' win rate">Opp.</th><th class="num">Rating</th></tr></thead><tbody>
+        ${d.standings.map((s, i) => html`<tr><td>${i + 1}</td><td>${s.display_name}</td><td class="num"><b>${s.points}</b></td><td class="num">${s.wins}–${s.losses}–${s.draws}</td><td class="num">${s.byes}</td><td class="num">${pct(s.omw)}</td><td class="num">${s.elo}</td></tr>`)}</tbody></table></div>` : html`<p class="muted">No results yet.</p>`}</section>
       <section class="panel"><h2>Players (${d.entrants.filter((x) => !x.dropped).length})</h2>
         <ul style="padding:0;list-style:none;margin:0 0 1rem">${d.entrants.map((x) => html`<li class="row" style="justify-content:space-between;padding:.25rem 0">
           <span>${who(x)} ${x.deck_name ? html`<small class="muted">${x.deck_name}</small>` : ''} ${x.dropped ? statusPill('retired', 'Dropped') : ''}</span>
@@ -827,6 +994,7 @@ pages.event = async ({ id }) => {
   hydrate();
 
   wirePods(main);
+  if ($('#champion-form')) onSubmit($('#champion-form'), async (x) => { await api('PUT', '/events/' + e.id, { winner_id: x.winner_id || null, winner_note: x.winner_note }); toast(x.winner_id ? 'Champion declared' : 'Champion cleared'); route(); });
   if ($('#join')) onSubmit($('#join'), async (x) => { await api('POST', `/events/${e.id}/entrants`, x); toast(entered ? 'Deck updated' : "You're in"); route(); });
   $('#leave')?.addEventListener('click', async () => { await api('DELETE', `/events/${e.id}/entrants/${state.user.id}`); toast('You left the event'); route(); });
   for (const b of $$('[data-drop]')) b.onclick = async () => { await api('DELETE', `/events/${e.id}/entrants/${b.dataset.drop}`); route(); };
@@ -865,7 +1033,7 @@ function podCard(p, closed = false) {
     <div class="pod-head"><b>Pod ${p.pod_no}${member ? ' · you' : ''}</b>${podStatus(p, closed)}</div>
     <ul class="pod-players">${p.players.map((x) => html`<li class="${p.winner_id === x.user_id ? 'winner' : ''}">
       <span class="seat" title="Turn order">${x.seat}</span><span class="thumb" ${x.commander ? raw(`data-art="${esc(x.commander)}"`) : ''}></span>
-      <span><b><a href="#/player/${x.user_id}" style="color:inherit;text-decoration:none">${x.display_name}</a></b><br><small>${x.commander || 'No deck chosen'}</small></span></li>`)}</ul>
+      <span><b><a href="#/player/${x.user_id}" style="color:inherit;text-decoration:none">${x.display_name}</a></b><br><small>${x.commander || 'No deck chosen'}</small> ${flagChip(x.flags, true)}</span></li>`)}</ul>
     ${!p.game_id && p.table_link ? html`<a class="btn small primary" href="${p.table_link}" target="_blank" rel="noopener">Join table</a>` : ''}
     ${!p.game_id && can ? podForms(p) : ''}
   </div>`;
@@ -985,7 +1153,10 @@ function organiserPodsPanel(c) {
       <option value="byes" ${s.pod_mode === 'byes' ? 'selected' : ''}>Only 4-player pods — extras sit out in turn</option></select></div>
     <div class="field"><label>Pairing</label><select name="pairing">
       <option value="mix" ${s.pairing === 'mix' ? 'selected' : ''}>Mix up opponents</option>
-      <option value="balanced" ${s.pairing === 'balanced' ? 'selected' : ''}>Mix up opponents and spread win rates</option></select></div>
+      <option value="level" ${s.pairing === 'level' ? 'selected' : ''}>Levelled — similar ratings together</option>
+      <option value="swiss" ${s.pairing === 'swiss' ? 'selected' : ''}>Swiss — similar season points together</option>
+      <option value="balanced" ${s.pairing === 'balanced' ? 'selected' : ''}>Balanced — spread strong players out</option></select>
+      <small class="muted">All of these also avoid recent repeat opponents. Ratings are ELO and carry across seasons.</small></div>
     <div class="field"><label style="display:flex;gap:.5rem;align-items:center;font-weight:400"><input type="checkbox" name="auto_generate" ${s.auto_generate ? 'checked' : ''}> Make pods automatically on the first day</label></div>
     <p class="form-error"></p>
     <button type="submit">Save settings</button>
@@ -1120,34 +1291,299 @@ pages.sets = async (_, q) => {
 };
 
 // ---------- organiser
-pages.admin = async () => {
+// ---------- organiser console
+const CONSOLE_TABS = [['todo', 'To do'], ['pods', 'Pods & games'], ['events', 'Events'], ['seasons', 'Seasons'], ['releases', 'Releases'], ['bans', 'Bans'], ['players', 'Players'], ['activity', 'Activity']];
+
+pages.admin = async (_, q) => {
   if (!isAdmin()) { main.innerHTML = String(empty('Organisers only.')); return; }
-  const [pools, pend, disp, users, log] = await Promise.all([api('GET', '/pool?status=pending'), api('GET', '/games?status=pending'), api('GET', '/games?status=disputed'), api('GET', '/admin/users'), api('GET', '/admin/audit')]);
-  main.innerHTML = String(html`<h1>Organiser</h1>
-    <div class="grid halves section">
-      <section><h2>Pools to verify (${pools.length})</h2>${pools.length ? html`<div class="panel table-wrap"><table><tbody>${pools.map((p) => html`<tr>
-        <td>${p.display_name}</td><td><b>${p.set_name}</b><br><small>${p.card_count} cards, ${p.boosters} boosters</small>${p.others_for_set ? html`<br><small class="form-error">Already has ${plural(p.others_for_set, 'submission')} for this set</small>` : ''}</td>
-        <td>${dateFmt(p.created_at)}</td><td><a class="btn small primary" href="#/pool/${p.id}">Review</a></td></tr>`)}</tbody></table></div>` : empty('All caught up.')}</section>
-      <section><h2>Games needing attention (${pend.length + disp.length})</h2>${pend.length + disp.length ? html`<div class="panel">${[...disp, ...pend].map(gameRow)}</div>` : empty('Nothing waiting.')}</section>
-    </div>
-    <section class="section"><div class="head-row"><h2>Players</h2><a class="btn small" href="/api/admin/export" download>Download a backup (JSON)</a></div>
-      <div class="panel table-wrap"><table><thead><tr><th>Player</th><th>Username</th><th>Role</th><th>Active</th><th>Weekly pods</th><th>Reset password</th><th></th></tr></thead><tbody>
-      ${users.map((u) => html`<tr data-uid="${u.id}"><td>${u.display_name}</td><td>@${u.username}</td>
-        <td><select name="role" style="width:auto"><option value="player" ${u.role === 'player' ? 'selected' : ''}>Player</option><option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Organiser</option></select></td>
-        <td><input type="checkbox" name="active" ${u.active ? 'checked' : ''} aria-label="Active"></td>
-        <td><input type="checkbox" name="in_rotation" ${u.in_rotation ? 'checked' : ''} aria-label="In weekly pods"></td>
-        <td><input name="new_password" type="text" placeholder="New password" autocomplete="off" style="max-width:12rem"></td>
-        <td><button class="small" data-save="${u.id}">Save</button></td></tr>`)}</tbody></table></div>
-      <p><small>New players sign up with the league code you set when deploying. Share the site link and code in your Discord.</small></p></section>
-    <section class="section"><h2>Recent organiser activity</h2>
-      ${log.length ? html`<div class="panel table-wrap"><table><thead><tr><th>When</th><th>Who</th><th>What</th></tr></thead><tbody>
-        ${log.slice(0, 40).map((a) => html`<tr><td>${dateFmt(a.created_at)}</td><td>${a.display_name || html`<span class="muted">Scheduled job</span>`}</td><td><b>${a.action.replace(/_/g, ' ')}</b> <small class="muted">${a.detail}</small></td></tr>`)}
-      </tbody></table></div>` : empty('Nothing logged yet.')}</section>`);
-  for (const b of $$('[data-save]')) b.onclick = async () => {
-    const tr = b.closest('tr'); const v = (n) => $(`[name=${n}]`, tr);
-    try { await api('PUT', '/admin/users/' + b.dataset.save, { role: v('role').value, active: v('active').checked, in_rotation: v('in_rotation').checked, new_password: v('new_password').value || undefined }); v('new_password').value = ''; toast('Saved'); }
-    catch (x) { toast(x.message, true); }
-  };
+  const tab = CONSOLE_TABS.some(([k]) => k === q.get('tab')) ? q.get('tab') : 'todo';
+  const con = await api('GET', '/admin/console');
+  const todo = con.pools.length + con.games.length + con.pods.length + con.flagged.length;
+  const body = await consoleTab[tab](con);
+  main.innerHTML = String(html`
+    <div class="head-row"><h1>Organiser console</h1>
+      <span class="muted">${plural(con.counts.players, 'player')}, ${plural(con.counts.sets_open, 'set')} open, ${plural(con.counts.events, 'event')} running</span></div>
+    <div class="tabs" role="tablist">${CONSOLE_TABS.map(([k, l]) => html`<button role="tab" aria-selected="${k === tab}" data-ctab="${k}">${l}${k === 'todo' && todo ? html`<span class="badge-count">${todo}</span>` : ''}</button>`)}</div>
+    <div id="console-body">${body.markup}</div>`);
+  for (const b of $$('[data-ctab]')) b.onclick = () => (location.hash = '#/admin?tab=' + b.dataset.ctab);
+  hydrate();
+  await body.wire?.();
+};
+
+const consoleTab = {
+  // Everything waiting on an organiser
+  async todo(con) {
+    const winnerSelect = (players, selected = null) => html`<select name="winner_id" style="width:auto;min-width:160px" aria-label="Winner">
+      <option value="" ${selected === null ? '' : ''}>Choose the winner…</option>
+      ${players.map((x) => html`<option value="${x.user_id}" ${selected === x.user_id ? 'selected' : ''}>${x.display_name}</option>`)}
+      <option value="none">Nobody won (draw)</option></select>`;
+    return {
+      markup: html`
+        <section class="section"><h2>Pods waiting for a result (${con.pods.length})</h2>
+          ${con.pods.length ? html`<div class="panel table-wrap"><table><tbody>${con.pods.map((p) => html`<tr>
+            <td><a href="#/event/${p.event_id}"><b>${p.event_name}</b></a><br><small>${p.kind === 'cycle' ? '' : `Round ${p.round_no}, `}pod ${p.pod_no}</small></td>
+            <td>${p.players.map((x) => x.display_name).join(', ')}</td>
+            <td><form class="row" data-declare-pod="${p.id}">${winnerSelect(p.players)}<button class="small primary" type="submit">Declare winner</button><p class="form-error"></p></form></td></tr>`)}
+          </tbody></table></div>` : empty('Every pod has a result.')}
+          <p><small>A winner you declare counts straight away. No confirmation needed.</small></p></section>
+
+        <section class="section"><h2>Results to confirm (${con.games.length})</h2>
+          ${con.games.length ? html`<div class="panel table-wrap"><table><tbody>${con.games.map((g) => html`<tr>
+            <td>${dateFmt(g.played_on)}<br>${statusPill(g.status)}</td>
+            <td>${g.players.map((x) => html`<span style="${x.confirmed === -1 ? 'color:var(--loss)' : ''}">${x.display_name}${x.confirmed === 1 ? ' ✓' : x.confirmed === -1 ? ' (disputes)' : ''}</span>`).reduce((a, x, i) => html`${a}${i ? ', ' : ''}${x}`, '')}
+              ${g.event_name ? html`<br><small>${g.event_name}</small>` : ''}</td>
+            <td><form class="row" data-confirm-game="${g.id}">${winnerSelect(g.players, g.winner_id)}<button class="small primary" type="submit">Confirm</button>
+              <a class="btn small" href="#/game/${g.id}">Open</a><p class="form-error"></p></form></td></tr>`)}
+          </tbody></table></div>` : empty('No results waiting.')}</section>
+
+        <section class="section"><h2>Decks with problems (${con.flagged.length})</h2>
+          ${con.flagged.length ? html`<div class="panel table-wrap"><table><tbody>${con.flagged.map((dk) => html`<tr>
+            <td>${dk.display_name}</td><td><a href="#/deck/${dk.id}"><b>${dk.name}</b></a><br><small>${dk.commander}</small></td>
+            <td>${flagChip(dk.flags)}<br><small class="muted">${[...(dk.flags.banned_names || []).map((n) => n + ' (banned)'), ...(dk.flags.missing_names || [])].slice(0, 6).join(', ')}${(dk.flags.missing + dk.flags.banned) > 6 ? '…' : ''}</small></td></tr>`)}</tbody></table></div>`
+            : empty('Every current deck is legal against its owner\'s verified pool and the ban list.')}
+          ${con.unchecked ? html`<p><small class="muted">${plural(con.unchecked, 'deck')} still being checked. Reload in a moment.</small></p>` : ''}</section>
+
+        <section class="section"><h2>Pools to verify (${con.pools.length})</h2>
+          ${con.pools.length ? html`<div class="panel table-wrap"><table><tbody>${con.pools.map((p) => html`<tr>
+            <td>${p.display_name}</td><td><b>${p.set_name}</b><br><small>${plural(p.card_count, 'card')}, ${p.boosters} boosters</small>${p.others_for_set ? html`<br><small class="form-error">Already has ${plural(p.others_for_set, 'submission')} for this set</small>` : ''}</td>
+            <td>${dateFmt(p.created_at)}</td><td><a class="btn small primary" href="#/pool/${p.id}">Review</a></td></tr>`)}</tbody></table></div>` : empty('All caught up.')}</section>`,
+      wire() {
+        for (const f of $$('form[data-declare-pod]')) onSubmit(f, async (x) => {
+          if (!x.winner_id) throw new Error('Choose the winner first');
+          await api('POST', `/pods/${f.dataset.declarePod}/result`, { winner_id: x.winner_id === 'none' ? null : x.winner_id });
+          toast('Winner declared'); route();
+        });
+        for (const f of $$('form[data-confirm-game]')) onSubmit(f, async (x) => {
+          if (!x.winner_id) throw new Error('Choose the winner first');
+          await api('PUT', `/games/${f.dataset.confirmGame}`, { winner_id: x.winner_id === 'none' ? null : x.winner_id, status: 'confirmed' });
+          toast('Result confirmed'); route();
+        });
+      },
+    };
+  },
+
+  // Weekly/fortnightly pod set-up, plus logging a game directly
+  async pods() {
+    const [c, games] = await Promise.all([api('GET', '/cycles'), api('GET', '/games')]);
+    const cur = c.current;
+    return {
+      markup: html`<div class="grid two">
+        <section>
+          <h2>This ${cycleWord(c.settings)}: ${rangeFmt(cur.starts_on, cur.ends_on)}</h2>
+          ${cur.detail ? html`<p>${cur.detail.rounds.flatMap((r) => r.pods).filter((p) => p.game_id).length} of ${cur.detail.rounds.flatMap((r) => r.pods).length} pods played. <a href="#/pods">See the pods</a></p>`
+            : html`<p class="muted">Pods not made yet. ${plural(cur.in_count, 'player')} in.</p>`}
+          <div class="row" style="margin-bottom:1.5rem"><a class="btn primary" href="#/games/new">Log a game</a><small class="muted">Games you log as an organiser count straight away.</small></div>
+          <h2>Recent games</h2>
+          ${games.length ? html`<div class="panel">${games.slice(0, 15).map(gameRow)}</div>` : empty('No games yet.')}
+        </section>
+        <aside>${organiserPodsPanel(c)}</aside></div>`,
+      wire() { wireOrganiserPods(c); },
+    };
+  },
+
+  async events() {
+    const [events, users] = await Promise.all([api('GET', '/events'), api('GET', '/users')]);
+    return {
+      markup: html`<div class="grid two">
+        <section>
+          <h2>Events</h2>
+          ${events.length ? html`<div class="stack">${events.map((e) => html`<form class="panel" data-event="${e.id}">
+            <div class="head-row" style="margin-bottom:.6rem"><a href="#/event/${e.id}"><b>${e.name}</b></a>${statusPill(e.status)}</div>
+            <p class="muted" style="margin:0 0 .8rem"><small>${e.swiss ? `Swiss, ${e.rounds_planned} rounds${e.top_cut ? ' + final' : ''}` : e.format === 'knockout' ? 'Knockout' : 'Pod rounds'}, ${plural(e.entrants, 'player')}, ${plural(e.rounds, 'round')} made${e.starts_at ? ', ' + dateFmt(e.starts_at) : ''}</small></p>
+            ${e.winner_name ? html`<p style="margin:0 0 .8rem"><b>Champion: ${e.winner_name}</b></p>` : ''}
+            <div class="row">
+              <select name="winner_id" style="width:auto" aria-label="Champion of ${e.name}"><option value="">No champion yet</option>${users.map((u) => html`<option value="${u.id}" ${e.winner_id === u.id ? 'selected' : ''}>${u.display_name}</option>`)}</select>
+              <select name="status" style="width:auto" aria-label="Status of ${e.name}">${['open', 'running', 'finished'].map((st) => html`<option ${st === e.status ? 'selected' : ''}>${st}</option>`)}</select>
+              <button class="small primary" type="submit">Save</button><a class="btn small" href="#/event/${e.id}">${e.status === 'finished' ? 'Open' : 'Make pods'}</a>
+            </div><p class="form-error"></p></form>`)}</div>` : empty('No events yet.')}
+        </section>
+        <form class="panel" id="ev-form" style="align-self:start"><h2>New event</h2>
+          <div class="field"><label for="ev-name">Name</label><input id="ev-name" name="name" required placeholder="e.g. Release 2 launch night"></div>
+          <div class="fields">
+            <div class="field"><label for="ev-format">Format</label><select id="ev-format" name="format"><option value="swiss">Swiss tournament</option><option value="pods">Pod rounds</option><option value="knockout">Knockout</option></select></div>
+            <div class="field"><label for="ev-date">Date</label><input id="ev-date" type="date" name="starts_at"></div>
+          </div>
+          <div class="fields" id="swiss-opts">
+            <div class="field"><label for="ev-rounds">Swiss rounds</label><select id="ev-rounds" name="rounds_planned">${[2, 3, 4, 5, 6].map((n) => html`<option ${n === 3 ? 'selected' : ''}>${n}</option>`)}</select></div>
+            <div class="field"><label style="display:flex;gap:.5rem;align-items:center;font-weight:400;margin-top:1.8rem"><input type="checkbox" name="top_cut" checked> Top 4 play a final</label></div>
+          </div>
+          <div class="field"><label>Players</label><div class="check-list">${users.map((u) => html`<label><input type="checkbox" name="user_ids" data-multi="1" value="${u.id}" checked> ${u.display_name}</label>`)}</div></div>
+          <div class="field"><label for="ev-notes">Notes <span class="hint">— optional</span></label><input id="ev-notes" name="notes"></div>
+          <p class="form-error"></p><button class="primary" type="submit">Create event</button></form></div>`,
+      wire() {
+        for (const f of $$('form[data-event]')) onSubmit(f, async (x) => {
+          const before = events.find((e) => e.id === +f.dataset.event);
+          const body = { status: x.status };
+          if (String(before.winner_id ?? '') !== x.winner_id) { body.winner_id = x.winner_id || null; if (x.winner_id && x.status === before.status) delete body.status; }
+          await api('PUT', '/events/' + f.dataset.event, body); toast(body.winner_id ? 'Champion declared' : 'Event saved'); route();
+        });
+        const fmt = $('#ev-format'); const sync = () => { $('#swiss-opts').hidden = fmt.value !== 'swiss'; }; fmt.onchange = sync; sync();
+        onSubmit($('#ev-form'), async (x) => { const r = await api('POST', '/events', { ...x, top_cut: !!x.top_cut }); toast('Event created'); location.hash = '#/event/' + r.id; });
+      },
+    };
+  },
+
+  async seasons() {
+    const se = await api('GET', '/seasons');
+    const users = await api('GET', '/users');
+    const P = se.points;
+    return {
+      markup: html`<div class="grid two">
+        <section>
+          <p class="muted" style="margin-top:0">A season runs from one release to the next. Opening a new release in <a href="#/admin?tab=releases">Releases</a> ends the current season, crowns its leader and starts the next. Points reset. Ratings (ELO) carry over and keep pods level.</p>
+          <div class="stack">${se.seasons.map((x) => html`<form class="panel" data-season="${x.id}">
+            <div class="head-row" style="margin-bottom:.6rem"><h3 style="margin:0">${x.name}</h3>${x.ends_on ? statusPill('finished', 'Finished') : statusPill('running', 'Current')}</div>
+            <div class="fields">
+              <div class="field"><label for="sn-${x.id}">Name</label><input id="sn-${x.id}" name="name" value="${x.name}"></div>
+              <div class="field"><label for="ss-${x.id}">Started</label><input id="ss-${x.id}" type="date" name="starts_on" value="${x.starts_on}"></div>
+              <div class="field"><label for="se-${x.id}">Ended</label><input id="se-${x.id}" type="date" name="ends_on" value="${x.ends_on || ''}" ${x.ends_on ? '' : 'disabled'}></div>
+              <div class="field"><label for="sc-${x.id}">Champion</label><select id="sc-${x.id}" name="champion_id"><option value="">${x.ends_on ? 'None' : 'Decided when it ends'}</option>${users.map((u) => html`<option value="${u.id}" ${x.champion_id === u.id ? 'selected' : ''}>${u.display_name}</option>`)}</select></div>
+            </div>
+            <div class="row"><button class="small primary" type="submit">Save</button><button type="button" class="small" data-view-season="${x.id}">Standings</button></div>
+            <div data-season-table="${x.id}"></div><p class="form-error"></p></form>`)}</div>
+        </section>
+        <aside class="stack">
+          <form class="panel" id="points-form"><h3>Points</h3>
+            <div class="fields">
+              <div class="field"><label for="pw">Win</label><input id="pw" type="number" min="0" max="10" name="points_win" value="${P.win}"></div>
+              <div class="field"><label for="pd">Draw (nobody won)</label><input id="pd" type="number" min="0" max="10" name="points_draw" value="${P.draw}"></div>
+              <div class="field"><label for="pb">Bye</label><input id="pb" type="number" min="0" max="10" name="points_bye" value="${P.bye}"></div>
+            </div><p class="form-error"></p><button class="small primary" type="submit">Save points</button>
+            <p><small class="muted">Applies to season and Swiss standings, including past results.</small></p></form>
+          <form class="panel" id="new-season"><h3>Start a new season now</h3>
+            <p class="muted"><small>Normally automatic when a release opens. This ends ${se.current ? se.current.name : 'the current season'} today and crowns its leader, unless you've picked a champion.</small></p>
+            <div class="field"><label for="ns-name">Name <span class="hint">— optional</span></label><input id="ns-name" name="name" placeholder="e.g. Season 3: Release 2"></div>
+            <p class="form-error"></p><button class="small danger" type="submit">End this season and start a new one</button></form>
+        </aside></div>`,
+      wire() {
+        for (const f of $$('form[data-season]')) onSubmit(f, async (x) => {
+          await api('PUT', '/seasons/' + f.dataset.season, { name: x.name, starts_on: x.starts_on, ...(x.ends_on !== undefined ? { ends_on: x.ends_on } : {}), champion_id: x.champion_id || null });
+          toast('Season saved'); route();
+        });
+        for (const b of $$('[data-view-season]')) b.onclick = async () => {
+          const r = await api('GET', '/seasons/' + b.dataset.viewSeason);
+          $(`[data-season-table="${b.dataset.viewSeason}"]`).innerHTML = String(r.standings.length ? html`<table style="margin-top:.8rem"><thead><tr><th>#</th><th>Player</th><th class="num">Pts</th><th class="num">W–L–D</th><th class="num">Byes</th></tr></thead><tbody>
+            ${r.standings.map((st) => html`<tr><td>${st.rank}</td><td>${st.display_name}</td><td class="num"><b>${st.points}</b></td><td class="num">${st.wins}–${st.losses}–${st.draws}</td><td class="num">${st.byes}</td></tr>`)}</tbody></table>` : html`<p class="muted">No confirmed results in this season.</p>`);
+        };
+        onSubmit($('#points-form'), async (x) => { await api('PUT', '/cycles/settings', x); toast('Points saved'); route(); });
+        onSubmit($('#new-season'), async (x) => {
+          if (!confirm(`End ${se.current ? se.current.name : 'the current season'} today and start a new season?`)) return;
+          await api('POST', '/seasons', x); toast('New season started'); route();
+        });
+      },
+    };
+  },
+
+  async releases() {
+    const r = await api('GET', '/releases');
+    const nextUnassigned = r.unassigned.slice(0, 60);
+    return {
+      markup: html`<p class="muted">Opening a release lets every player submit card pools for its sets${state.league ? '' : ''}. If Discord is connected, it's announced there too.</p>
+        <div class="stack">${r.blocks.map((b) => html`<form class="panel" data-release="${b.name}">
+          <div class="head-row" style="margin-bottom:.6rem"><h3 style="margin:0">${b.name}</h3>
+            ${b.open ? statusPill('verified', 'Open') : b.partly ? statusPill('pending', 'Partly open') : statusPill('finished', 'Not open yet')}</div>
+          <p style="margin:0 0 .8rem">${b.sets.map((st) => html`<span class="pill ${st.released ? 'verified' : ''}" style="margin:0 .3rem .3rem 0" title="${st.boosters ?? '?'} boosters">${st.code} · ${st.name.replace(/\s*\(.*\)/, '')}</span>`)}</p>
+          <div class="row">
+            <label for="rm-${b.name}" style="margin:0">Opens</label><input id="rm-${b.name}" type="month" name="league_release" value="${b.league_release || ''}" style="width:auto">
+            <button class="small" type="submit" data-act="save">Save date</button>
+            ${b.open ? html`<button class="small danger" type="submit" data-act="close">Close release</button>` : html`<button class="small primary" type="submit" data-act="open">Open release</button>`}
+          </div><p class="form-error"></p></form>`)}</div>
+
+        <form class="panel section" id="new-release" style="margin-top:1.5rem"><h2>New release</h2>
+          <div class="fields">
+            <div class="field"><label for="nr-name">Name</label><input id="nr-name" name="name" required placeholder="e.g. Release 4"></div>
+            <div class="field"><label for="nr-month">Opens</label><input id="nr-month" type="month" name="league_release"></div>
+          </div>
+          <div class="field"><label>Sets <span class="hint">— the next sets not in any release, in release order</span></label>
+            <div class="check-list" style="max-height:320px;overflow:auto;padding:.3rem">${nextUnassigned.map((st) => html`<label><input type="checkbox" name="codes" data-multi="1" value="${st.code}"> ${st.name} <small class="muted">${st.code}, ${st.release_date?.slice(0, 4)}</small></label>`)}</div></div>
+          <label style="display:flex;gap:.5rem;align-items:center;font-weight:400"><input type="checkbox" name="released"> Open it straight away</label>
+          <p class="form-error"></p><button class="primary" type="submit">Create release</button></form>`,
+      wire() {
+        for (const f of $$('form[data-release]')) {
+          let act = 'save';
+          for (const b of $$('[data-act]', f)) b.onclick = () => (act = b.dataset.act);
+          onSubmit(f, async (x) => {
+            const name = f.dataset.release;
+            if (act === 'open' && !confirm(`Open ${name}? Players can then submit pools for its sets. If it hasn't been opened before, this also ends the current season, crowns its leader and starts a new season.`)) return;
+            const body = { league_release: x.league_release };
+            if (act !== 'save') body.released = act === 'open';
+            await api('PUT', '/releases/' + encodeURIComponent(name), body);
+            toast(act === 'open' ? `${name} is open` : act === 'close' ? `${name} closed` : 'Saved'); route();
+          });
+        }
+        onSubmit($('#new-release'), async (x) => {
+          if (!x.codes?.length) throw new Error('Tick at least one set');
+          await api('POST', '/releases', { ...x, released: !!x.released }); toast('Release created'); route();
+        });
+      },
+    };
+  },
+
+  async bans() {
+    const [b, users, d] = await Promise.all([api('GET', '/bans'), api('GET', '/users'), api('GET', '/dashboard')]);
+    const catLabel = { progressive: 'Monthly ban', 'winrate-unban': 'Win-rate unban', 'lowest-pick': 'Lowest win-rate pick' };
+    const label = { ban: 'Banned', unban: 'Unbanned', pick: 'Picked' };
+    return {
+      markup: html`<div class="grid two">
+        <section>
+          <div class="panel section">
+            <h3>Who's on duty</h3>
+            ${d.lowest ? html`<p>${who(d.lowest)} has the lowest win rate (${pct(d.lowest.winrate)}): <b>two bans this month</b>.</p>` : html`<p class="muted">Not enough confirmed games yet to say who bans.</p>`}
+            ${d.highest ? html`<p style="margin:0">${who(d.highest)} leads on ${pct(d.highest.winrate)}: <b>picks the quarterly unban</b>.</p>` : ''}
+          </div>
+          <h2>Recent changes</h2>
+          ${b.history.filter((h) => h.category !== 'starting').length ? html`<div class="panel table-wrap"><table><tbody>${b.history.filter((h) => h.category !== 'starting').slice(0, 40).map((h) => html`<tr>
+            <td>${monthFmt(h.month)}</td><td>${label[h.action]} ${cardLink(h.card_name)}${h.action === 'pick' && h.for_user_name ? ` for ${h.for_user_name}` : ''}<br><small>${catLabel[h.category] || h.category}${h.chosen_by_name ? ', chosen by ' + h.chosen_by_name : ''}</small></td>
+            <td><button class="small danger" data-del-ban="${h.id}">Remove</button></td></tr>`)}</tbody></table></div>` : empty('No bans recorded yet. The starting ban list is on the Bans page.')}
+        </section>
+        <form class="panel" id="ban-form" style="align-self:start"><h2>Record a change</h2>
+          <div class="field"><label for="bf-card">Card name</label><input id="bf-card" name="card_name" required list="banned-names" placeholder="e.g. Juggernaut"><datalist id="banned-names">${b.banned.map((n) => html`<option value="${n}">`)}</datalist></div>
+          <div class="field"><label for="bf-action">Change</label><select id="bf-action" name="action"><option value="ban">Ban</option><option value="unban">Unban</option><option value="pick">Add to a player's pool</option></select></div>
+          <div class="field"><label for="bf-cat">Type</label><select id="bf-cat" name="category">${Object.entries(catLabel).map(([k, l]) => html`<option value="${k}">${l}</option>`)}</select></div>
+          <div class="field"><label for="bf-by">Chosen by</label><select id="bf-by" name="chosen_by"><option value="">—</option>${users.map((u) => html`<option value="${u.id}" ${d.lowest?.id === u.id ? 'selected' : ''}>${u.display_name} (${pct(u.winrate)})</option>`)}</select></div>
+          <div class="field" id="for-user" hidden><label for="bf-for">Whose pool?</label><select id="bf-for" name="for_user"><option value="">—</option>${users.map((u) => html`<option value="${u.id}">${u.display_name}</option>`)}</select></div>
+          <div class="field"><label for="bf-month">Month</label><input id="bf-month" type="month" name="month" value="${today().slice(0, 7)}"></div>
+          <div class="field"><label for="bf-reason">Reason <span class="hint">— optional</span></label><input id="bf-reason" name="reason"></div>
+          <p class="form-error"></p><button class="primary" type="submit">Record</button></form></div>`,
+      wire() {
+        const f = $('#ban-form'), act = $('[name=action]', f), cat = $('[name=category]', f);
+        act.onchange = () => { $('#for-user').hidden = act.value !== 'pick'; cat.value = act.value === 'pick' ? 'lowest-pick' : act.value === 'unban' ? 'winrate-unban' : 'progressive'; };
+        onSubmit(f, async (x) => { await api('POST', '/bans', x); toast('Recorded'); route(); });
+        for (const btn of $$('[data-del-ban]')) btn.onclick = async () => { if (!confirm('Remove this entry?')) return; await api('DELETE', '/bans/' + btn.dataset.delBan); route(); };
+      },
+    };
+  },
+
+  async players() {
+    const users = await api('GET', '/admin/users');
+    return {
+      markup: html`<div class="head-row"><h2>Players</h2><a class="btn small" href="/api/admin/export" download>Download a backup (JSON)</a></div>
+        <div class="panel table-wrap"><table><thead><tr><th>Player</th><th>Username</th><th>Role</th><th>Active</th><th>Weekly pods</th><th>Reset password</th><th></th></tr></thead><tbody>
+        ${users.map((u) => html`<tr data-uid="${u.id}"><td>${u.display_name}</td><td>@${u.username}</td>
+          <td><select name="role" style="width:auto" aria-label="Role"><option value="player" ${u.role === 'player' ? 'selected' : ''}>Player</option><option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Organiser</option></select></td>
+          <td><input type="checkbox" name="active" ${u.active ? 'checked' : ''} aria-label="Active"></td>
+          <td><input type="checkbox" name="in_rotation" ${u.in_rotation ? 'checked' : ''} aria-label="In weekly pods"></td>
+          <td><input name="new_password" type="text" placeholder="New password" autocomplete="off" style="max-width:12rem" aria-label="New password"></td>
+          <td><button class="small" data-save="${u.id}">Save</button></td></tr>`)}</tbody></table></div>
+        <p><small>New players sign up with the league code. Share the site link and the code in your Discord.</small></p>`,
+      wire() {
+        for (const b of $$('[data-save]')) b.onclick = async () => {
+          const tr = b.closest('tr'); const v = (n) => $(`[name=${n}]`, tr);
+          try { await api('PUT', '/admin/users/' + b.dataset.save, { role: v('role').value, active: v('active').checked, in_rotation: v('in_rotation').checked, new_password: v('new_password').value || undefined }); v('new_password').value = ''; toast('Saved'); }
+          catch (x) { toast(x.message, true); }
+        };
+      },
+    };
+  },
+
+  async activity() {
+    const log = await api('GET', '/admin/audit');
+    return {
+      markup: log.length ? html`<div class="panel table-wrap"><table><thead><tr><th>When</th><th>Who</th><th>What</th></tr></thead><tbody>
+        ${log.map((a) => html`<tr><td>${dateFmt(a.created_at)}</td><td>${a.display_name || html`<span class="muted">Scheduled job</span>`}</td><td><b>${a.action.replace(/_/g, ' ')}</b> <small class="muted">${a.detail}</small></td></tr>`)}
+      </tbody></table></div>` : empty('Nothing logged yet.'),
+    };
+  },
 };
 
 // ---------- auth

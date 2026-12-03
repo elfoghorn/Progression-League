@@ -4,6 +4,7 @@
 import { parseList, deckCards, tally, normName, countCards, BASICS } from '../public/js/cardlist.js';
 
 import { planCycle, podSizes, pairWeights, pairKey, cycleWindow, addDays, shuffle } from './pods.js';
+import { computeElo, computeStandings, START_ELO } from './ratings.js';
 
 const SESSION_DAYS = 30;
 const LEGACY_ITER = 100000;          // hashes written before iterations were stored
@@ -149,7 +150,7 @@ async function poolFor(db, userId) {
   return { verified, pending };
 }
 
-async function checkDeck(db, userId, rawText, commander, partner) {
+function checkDeckWith({ verified, pending }, banned, rawText, commander, partner) {
   const cards = deckCards(rawText);
   const deck = tally(cards);
   // Make sure the commander(s) are counted even if the list didn't include them.
@@ -158,8 +159,6 @@ async function checkDeck(db, userId, rawText, commander, partner) {
     if (!deck.has(k)) deck.set(k, { name: c, qty: 1 });
   }
   const total = [...deck.values()].reduce((n, c) => n + c.qty, 0);
-  const { verified, pending } = await poolFor(db, userId);
-  const banned = await bannedSet(db);
   const missing = [], bannedHits = [], dupes = [];
   for (const [k, c] of deck) {
     if (banned.has(k)) bannedHits.push(c.name);
@@ -172,6 +171,125 @@ async function checkDeck(db, userId, rawText, commander, partner) {
     total, size_ok: total === 100, missing, banned: bannedHits, singleton_breaks: dupes,
     legal: total === 100 && !missing.length && !bannedHits.length && !dupes.length,
   };
+}
+
+async function checkDeck(db, userId, rawText, commander, partner) {
+  return checkDeckWith(await poolFor(db, userId), await bannedSet(db), rawText, commander, partner);
+}
+
+// ---- deck legality flags, cached per deck version.
+// check_key = "<ban epoch>:<owner's pool epoch>"; when either moves on, the cached check is stale.
+const FLAG_BUDGET = 25; // stale decks re-checked per request, to stay inside the CPU limit
+async function bumpBanEpoch(db) { await run(db, `UPDATE settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'legality_epoch'`); }
+async function bumpPoolEpoch(db, userId) { await run(db, 'UPDATE users SET pool_epoch = pool_epoch + 1 WHERE id = ?', userId); }
+const flagSummary = (c) => ({ legal: c.legal, total: c.total, size_ok: c.size_ok, missing: c.missing.length, banned: c.banned.length,
+  singleton: c.singleton_breaks.length, missing_names: c.missing.slice(0, 12).map(m => m.name), banned_names: c.banned.slice(0, 12) });
+
+/** Map<versionId, flags|null> — null means "not checked yet" (over this request's budget). */
+async function deckFlags(db, versionIds) {
+  const ids = [...new Set(versionIds.filter(Boolean))];
+  const out = new Map();
+  if (!ids.length) return out;
+  const epoch = (await one(db, `SELECT value FROM settings WHERE key = 'legality_epoch'`))?.value || '0';
+  const rows = [];
+  for (let i = 0; i < ids.length; i += 90) {
+    const part = ids.slice(i, i + 90);
+    rows.push(...await all(db, `SELECT v.id, v.raw_text, v.commander, v.partner, v.check_json, v.check_key, d.user_id, u.pool_epoch
+      FROM deck_versions v JOIN decks d ON d.id = v.deck_id JOIN users u ON u.id = d.user_id WHERE v.id IN (${part.map(() => '?').join(',')})`, ...part));
+  }
+  const stale = [];
+  for (const r of rows) {
+    const key = `${epoch}:${r.pool_epoch}`;
+    if (r.check_key === key && r.check_json) out.set(r.id, JSON.parse(r.check_json));
+    else stale.push({ ...r, key });
+  }
+  if (stale.length) {
+    const banned = await bannedSet(db);
+    const pools = new Map(), writes = [];
+    for (const r of stale.slice(0, FLAG_BUDGET)) {
+      if (!pools.has(r.user_id)) pools.set(r.user_id, await poolFor(db, r.user_id));
+      const f = flagSummary(checkDeckWith(pools.get(r.user_id), banned, r.raw_text, r.commander, r.partner));
+      out.set(r.id, f);
+      writes.push(stmt(db, 'UPDATE deck_versions SET check_json = ?, check_key = ? WHERE id = ?', JSON.stringify(f), r.key, r.id));
+    }
+    for (const r of stale.slice(FLAG_BUDGET)) out.set(r.id, null);
+    if (writes.length) await db.batch(writes);
+  }
+  return out;
+}
+
+// ---- ratings & seasons
+async function confirmedGames(db, from = null, to = null) {
+  const rows = await all(db, `SELECT g.id, g.played_on, g.winner_id, gp.user_id FROM games g JOIN game_players gp ON gp.game_id = g.id
+    WHERE g.status = 'confirmed' ${from ? 'AND g.played_on >= ?' : ''} ${to ? 'AND g.played_on <= ?' : ''} ORDER BY g.played_on, g.id`, ...[from, to].filter(Boolean));
+  const games = new Map();
+  for (const r of rows) {
+    if (!games.has(r.id)) games.set(r.id, { id: r.id, played_on: r.played_on, winner_id: r.winner_id, players: [] });
+    games.get(r.id).players.push(r.user_id);
+  }
+  return [...games.values()];
+}
+const eloMap = async (db) => computeElo(await confirmedGames(db));
+async function pointsSettings(db) {
+  const s = await getSettings(db);
+  return { win: +s.points_win || 3, draw: +(s.points_draw ?? 1), loss: 0, bye: +(s.points_bye ?? 1) };
+}
+const currentSeason = (db) => one(db, `SELECT * FROM seasons WHERE ends_on IS NULL ORDER BY starts_on DESC LIMIT 1`);
+
+async function seasonStandings(db, season, elo = null) {
+  if (!season) return [];
+  const to = season.ends_on || '9999-12-31';
+  const [games, byes, points] = await Promise.all([
+    confirmedGames(db, season.starts_on, to),
+    all(db, `SELECT b.user_id FROM cycle_byes b JOIN cycles c ON c.id = b.cycle_id WHERE c.starts_on >= ? AND c.starts_on <= ? AND c.starts_on <= date('now')
+      UNION ALL SELECT eb.user_id FROM event_byes eb JOIN rounds r ON r.id = eb.round_id WHERE substr(r.created_at, 1, 10) >= ? AND substr(r.created_at, 1, 10) <= ?`,
+      season.starts_on, to, season.starts_on, to),
+    pointsSettings(db),
+  ]);
+  return computeStandings(games, byes.map(b => b.user_id), { points, elo: elo || await eloMap(db) });
+}
+
+async function withPlayers(db, rows) {
+  const users = new Map((await all(db, 'SELECT id, display_name, avatar_card FROM users')).map(u => [u.id, u]));
+  const decks = new Map((await all(db, `SELECT d.user_id, d.id AS deck_id, d.name AS deck_name, v.commander, v.partner FROM decks d
+      JOIN deck_versions v ON v.deck_id = d.id AND v.version_no = (SELECT MAX(version_no) FROM deck_versions WHERE deck_id = d.id)
+      WHERE d.status = 'current' AND d.id = (SELECT x.id FROM decks x WHERE x.user_id = d.user_id AND x.status = 'current' ORDER BY x.updated_at DESC LIMIT 1)`)).map(r => [r.user_id, r]));
+  return rows.filter(r => users.has(r.user_id)).map(r => ({ ...r, id: r.user_id, display_name: users.get(r.user_id).display_name, avatar_card: users.get(r.user_id).avatar_card, ...(decks.get(r.user_id) || {}) }));
+}
+
+/** Close the current season (crowning its leader unless a champion is set) and open a new one from today. */
+async function startSeason(env, { name, block = null, byUser = null }) {
+  const db = env.DB, t = today();
+  const cur = await currentSeason(db);
+  let champ = null;
+  // Games played on the day a release opens still count for the old season; the new one starts tomorrow
+  const ends = cur && cur.starts_on > t ? cur.starts_on : t, starts = addDays(ends, 1);
+  if (cur) {
+    const st = await seasonStandings(db, { ...cur, ends_on: ends });
+    champ = cur.champion_id || st.find(r => r.games > 0)?.user_id || null;
+    await run(db, 'UPDATE seasons SET ends_on = ?, champion_id = ? WHERE id = ?', ends, champ, cur.id);
+  }
+  const count = (await one(db, 'SELECT COUNT(*) AS n FROM seasons')).n;
+  const seasonName = name || `Season ${count + 1}${block ? ': ' + block : ''}`;
+  await run(db, 'INSERT INTO seasons (name, league_block, starts_on) VALUES (?,?,?)', seasonName, block, starts);
+  await audit(db, byUser, 'season_start', `${seasonName}${cur ? `; ${cur.name} ended` : ''}`);
+  if (cur) {
+    const w = champ ? await one(db, 'SELECT display_name FROM users WHERE id = ?', champ) : null;
+    await postToDiscord(env, `${w ? `🏆 **${w.display_name}** is the champion of **${cur.name}**!\n` : ''}**${seasonName}** starts tomorrow. Points reset; ELO ratings carry on.`);
+  }
+}
+
+// When a game becomes confirmed: if it was a Swiss final, its winner is the event's champion
+async function afterGameConfirmed(env, gameId) {
+  const db = env.DB;
+  const r = await one(db, `SELECT g.winner_id, r.seeding, e.id AS event_id, e.name, e.winner_id AS champ FROM games g
+    JOIN pods p ON p.id = g.pod_id JOIN rounds r ON r.id = p.round_id JOIN events e ON e.id = r.event_id
+    WHERE g.id = ? AND g.status = 'confirmed'`, gameId);
+  if (!r || r.seeding !== 'final' || !r.winner_id || r.champ === r.winner_id) return;
+  await run(db, `UPDATE events SET winner_id = ?, status = 'finished' WHERE id = ?`, r.winner_id, r.event_id);
+  const w = await one(db, 'SELECT display_name FROM users WHERE id = ?', r.winner_id);
+  await audit(db, null, 'event_champion', `${r.name}: ${w.display_name} (won the final)`);
+  await postToDiscord(env, `🏆 **${w.display_name}** wins the final of **${r.name}**!`);
 }
 
 // ---------------------------------------------------------------- router
@@ -269,7 +387,12 @@ route('GET', '/api/dashboard', async ({ env, user }) => {
   const db = env.DB;
   const stats = await playerStats(db);
   const minGames = +(env.MIN_GAMES_FOR_RANK || 3);
-  const ranked = stats.filter(s => s.games >= minGames).sort((a, b) => b.winrate - a.winrate || b.wins - a.wins);
+  const ranked = stats.filter(s => s.games >= minGames).sort((a, b) => b.winrate - a.winrate || b.wins - a.wins || b.games - a.games);
+  // Each player's most recently updated current deck, so the leaderboard can show their commander
+  const decks = new Map((await all(db, `SELECT d.user_id, d.id AS deck_id, d.name AS deck_name, v.commander, v.partner FROM decks d
+      JOIN deck_versions v ON v.deck_id = d.id AND v.version_no = (SELECT MAX(version_no) FROM deck_versions WHERE deck_id = d.id)
+      WHERE d.status = 'current' AND d.id = (SELECT x.id FROM decks x WHERE x.user_id = d.user_id AND x.status = 'current' ORDER BY x.updated_at DESC LIMIT 1)`)).map(r => [r.user_id, r]));
+  for (const s of stats) Object.assign(s, decks.get(s.id) || {});
   const recent = await gamesList(db, 'WHERE 1=1', [], 8);
   const events = await all(db, `SELECT e.*, (SELECT COUNT(*) FROM event_entrants WHERE event_id = e.id AND dropped = 0) AS entrants
                                 FROM events e WHERE status != 'finished' AND kind = 'event' ORDER BY COALESCE(starts_at, created_at) LIMIT 6`);
@@ -294,7 +417,9 @@ route('GET', '/api/dashboard', async ({ env, user }) => {
     mine = { to_confirm: toConfirm.map(r => r.id), pods: myPods };
   }
   return json({
-    leaderboard: ranked.slice(0, 10), unranked: stats.filter(s => s.games < minGames).length, min_games: minGames,
+    leaderboard: ranked, unranked: stats.filter(s => s.games < minGames).length,
+    unranked_players: stats.filter(s => s.games < minGames).sort((a, b) => b.games - a.games).map(s => ({ id: s.id, display_name: s.display_name, games: s.games })),
+    min_games: minGames,
     highest: ranked[0] || null, lowest: ranked.length > 1 ? ranked[ranked.length - 1] : null,
     recent, events, sets, banned_count: banned.size, recent_bans: recentBans, counts, mine,
   });
@@ -367,11 +492,39 @@ route('POST', '/api/pool', async ({ env, user, body }) => {
   return json({ id: r.meta.last_row_id });
 });
 
+// Several sets at once: [{ set_code, raw_text }]. All-or-nothing, so a bad row never leaves half a bulk upload behind.
+route('POST', '/api/pool/bulk', async ({ env, user, body }) => {
+  const db = env.DB;
+  const items = Array.isArray(body.submissions) ? body.submissions : [];
+  need(items.length, 400, 'Nothing to submit');
+  need(items.length <= 40, 400, 'Up to 40 sets per upload — split it in two');
+  const forUser = user.role === 'admin' && body.user_id ? intOrNull(body.user_id) : user.id;
+  if (forUser !== user.id) need(await one(db, 'SELECT id FROM users WHERE id = ?', forUser), 400, 'That player does not exist');
+  const codes = [...new Set(items.map(i => str(i.set_code, 10).toUpperCase()))];
+  need(codes.length === items.length, 400, 'Each set can only appear once in an upload — combine its lists first');
+  const sets = new Map((await all(db, `SELECT * FROM sets WHERE code IN (${codes.map(() => '?').join(',')})`, ...codes)).map(x => [x.code, x]));
+  const rows = [];
+  for (const it of items) {
+    const code = str(it.set_code, 10).toUpperCase(), set = sets.get(code);
+    need(set, 400, `${code || 'A row'} isn't a set the league knows`);
+    need(set.released || user.role === 'admin', 400, `${set.name} isn't open in the league yet`);
+    const text = String(it.raw_text || '').slice(0, 200000);
+    const cards = parseList(text).cards;
+    need(cards.length, 400, `No cards found for ${set.name}`);
+    rows.push({ code, text, count: countCards(cards), name: set.name });
+  }
+  await db.batch(rows.map(r => stmt(db, 'INSERT INTO pool_submissions (user_id, set_code, raw_text, card_count) VALUES (?,?,?,?)', forUser, r.code, r.text, r.count)));
+  const made = await all(db, `SELECT id, set_code, card_count FROM pool_submissions WHERE user_id = ? AND status = 'pending' ORDER BY id DESC LIMIT ?`, forUser, rows.length);
+  if (forUser !== user.id) await audit(db, user.id, 'pool_bulk_for_player', `user #${forUser}: ${rows.map(r => r.code).join(', ')}`);
+  return json({ created: made.reverse() });
+});
+
 route('DELETE', '/api/pool/:id', async ({ env, user, params }) => {
   const p = await one(env.DB, 'SELECT * FROM pool_submissions WHERE id = ?', params.id);
   need(p, 404, 'Not found');
   need(user.role === 'admin' || (p.user_id === user.id && p.status === 'pending'), 403, 'Only pending submissions can be withdrawn');
   await run(env.DB, 'DELETE FROM pool_submissions WHERE id = ?', p.id);
+  await bumpPoolEpoch(env.DB, p.user_id);
   return json({ ok: true });
 });
 
@@ -380,12 +533,14 @@ route('POST', '/api/pool/:id/review', async ({ env, user, params, body }) => {
   await run(env.DB, `UPDATE pool_submissions SET status = ?, admin_note = ?, check_json = COALESCE(?, check_json), reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?`,
     body.status, str(body.admin_note, 1000), body.check ? JSON.stringify(body.check).slice(0, 100000) : null, user.id, params.id);
   await audit(env.DB, user.id, 'pool_review', `submission #${params.id} → ${body.status}`);
+  const owner = await one(env.DB, 'SELECT user_id FROM pool_submissions WHERE id = ?', params.id);
+  if (owner) await bumpPoolEpoch(env.DB, owner.user_id);
   return json({ ok: true });
 }, { admin: true });
 
 // ---- decks
 async function decksList(db, where, params, limit = 500) {
-  return all(db, `
+  const rows = await all(db, `
     SELECT d.id, d.user_id, u.display_name, d.name, d.description, d.status, d.created_at, d.updated_at,
       v.id AS version_id, v.version_no, v.commander, v.partner, v.card_count,
       (SELECT COUNT(*) FROM game_players gp JOIN games g ON g.id = gp.game_id AND g.status = 'confirmed' WHERE gp.deck_id = d.id) AS games,
@@ -393,6 +548,9 @@ async function decksList(db, where, params, limit = 500) {
     FROM decks d JOIN users u ON u.id = d.user_id
     LEFT JOIN deck_versions v ON v.deck_id = d.id AND v.version_no = (SELECT MAX(version_no) FROM deck_versions WHERE deck_id = d.id)
     ${where} ORDER BY d.status, d.updated_at DESC LIMIT ${limit}`, ...params);
+  const flags = await deckFlags(db, rows.map(r => r.version_id));
+  for (const r of rows) r.flags = flags.get(r.version_id) ?? null;
+  return rows;
 }
 
 route('GET', '/api/decks', async ({ env, url }) => {
@@ -550,18 +708,23 @@ async function createGame(env, user, body, podId = null) {
   return res[res.length - 1].results[0].id;
 }
 
-async function refreshGameStatus(db, gameId) {
+async function refreshGameStatus(env, gameId) {
+  const db = env.DB;
   const g = await one(db, 'SELECT status FROM games WHERE id = ?', gameId);
-  if (!g || g.status === 'confirmed') return;
-  const rows = await all(db, 'SELECT confirmed FROM game_players WHERE game_id = ?', gameId);
-  const yes = rows.filter(r => r.confirmed === 1).length, no = rows.filter(r => r.confirmed === -1).length;
-  const status = no ? 'disputed' : yes >= 2 ? 'confirmed' : 'pending';
-  await run(db, 'UPDATE games SET status = ? WHERE id = ?', status, gameId);
+  if (!g) return;
+  if (g.status !== 'confirmed') {
+    const rows = await all(db, 'SELECT confirmed FROM game_players WHERE game_id = ?', gameId);
+    const yes = rows.filter(r => r.confirmed === 1).length, no = rows.filter(r => r.confirmed === -1).length;
+    const status = no ? 'disputed' : yes >= 2 ? 'confirmed' : 'pending';
+    await run(db, 'UPDATE games SET status = ? WHERE id = ?', status, gameId);
+    if (status !== 'confirmed') return;
+  }
+  await afterGameConfirmed(env, gameId);
 }
 
 route('POST', '/api/games', async ({ env, user, body }) => {
   const id = await createGame(env, user, body);
-  await refreshGameStatus(env.DB, id);
+  await refreshGameStatus(env, id);
   return json({ id });
 });
 
@@ -569,7 +732,7 @@ route('POST', '/api/games/:id/confirm', async ({ env, user, params, body }) => {
   const gp = await one(env.DB, 'SELECT * FROM game_players WHERE game_id = ? AND user_id = ?', params.id, user.id);
   need(gp, 403, "You weren't in that game");
   await run(env.DB, 'UPDATE game_players SET confirmed = ? WHERE game_id = ? AND user_id = ?', body.agree === false ? -1 : 1, params.id, user.id);
-  await refreshGameStatus(env.DB, params.id);
+  await refreshGameStatus(env, params.id);
   return json({ ok: true });
 });
 
@@ -584,7 +747,7 @@ route('PUT', '/api/games/:id', async ({ env, user, params, body }) => {
   await run(db, 'UPDATE games SET winner_id = ?, status = ?, notes = ?, duration_min = ?, played_on = ? WHERE id = ?',
     winner, status, str(body.notes ?? g.notes, 4000), body.duration_min === undefined ? g.duration_min : intOrNull(body.duration_min),
     /^\d{4}-\d{2}-\d{2}$/.test(body.played_on || '') ? body.played_on : g.played_on, g.id);
-  if (status === 'confirmed') await run(db, 'UPDATE game_players SET confirmed = 1 WHERE game_id = ? AND confirmed = -1', g.id);
+  if (status === 'confirmed') { await run(db, 'UPDATE game_players SET confirmed = 1 WHERE game_id = ? AND confirmed = -1', g.id); await afterGameConfirmed(env, g.id); }
   await audit(db, user.id, 'game_edit', `game #${g.id}: winner ${winner ?? 'none'}, ${status}`);
   return json({ ok: true });
 }, { admin: true });
@@ -611,7 +774,7 @@ async function eventDetail(db, id) {
       WHERE r.event_id = ? ORDER BY p.pod_no`, id),
     // Each seat carries the deck the player is bringing: the one they registered for this event,
     // else their most recently updated current deck — plus their overall record for the sleeve card.
-    all(db, `SELECT pp.*, u.display_name, u.avatar_card, d.id AS deck_id, d.name AS deck_name, v.commander, v.partner,
+    all(db, `SELECT pp.*, u.display_name, u.avatar_card, d.id AS deck_id, d.name AS deck_name, v.id AS version_id, v.commander, v.partner,
         (SELECT COUNT(*) FROM game_players gp JOIN games g ON g.id = gp.game_id AND g.status = 'confirmed' WHERE gp.user_id = pp.user_id) AS games,
         (SELECT COUNT(*) FROM games g WHERE g.winner_id = pp.user_id AND g.status = 'confirmed') AS wins
       FROM pod_players pp JOIN users u ON u.id = pp.user_id
@@ -622,30 +785,33 @@ async function eventDetail(db, id) {
       WHERE r.event_id = ? ORDER BY pp.seat`, id),
     one(db, 'SELECT * FROM cycles WHERE event_id = ?', id),
   ]);
+  if (e.winner_id) e.winner_name = (await one(db, 'SELECT display_name FROM users WHERE id = ?', e.winner_id))?.display_name;
+  const flags = await deckFlags(db, pp.map(x => x.version_id));
+  for (const x of pp) x.flags = flags.get(x.version_id) ?? null;
   for (const p of pods) p.players = pp.filter(x => x.pod_id === p.id);
-  for (const r of rounds) r.pods = pods.filter(p => p.round_id === r.id);
+  const byeRows = rounds.length ? await all(db, `SELECT eb.round_id, eb.user_id, u.display_name FROM event_byes eb JOIN users u ON u.id = eb.user_id
+    JOIN rounds r ON r.id = eb.round_id WHERE r.event_id = ?`, id) : [];
+  for (const r of rounds) { r.pods = pods.filter(p => p.round_id === r.id); r.byes = byeRows.filter(b => b.round_id === r.id); }
   if (cycle) cycle.byes = await all(db, `SELECT b.round_no, b.user_id, u.display_name FROM cycle_byes b JOIN users u ON u.id = b.user_id WHERE b.cycle_id = ? ORDER BY b.round_no, u.display_name`, cycle.id);
-  // standings: wins within the event
-  const standing = new Map(entrants.map(en => [en.user_id, { user_id: en.user_id, display_name: en.display_name, played: 0, wins: 0 }]));
-  for (const p of pods) {
-    if (!p.game_id || p.game_status !== 'confirmed') continue;
-    for (const pl of p.players) {
-      const s = standing.get(pl.user_id) || { user_id: pl.user_id, display_name: pl.display_name, played: 0, wins: 0 };
-      s.played++; if (p.winner_id === pl.user_id) s.wins++;
-      standing.set(pl.user_id, s);
-    }
-  }
-  const standings = [...standing.values()].sort((a, b) => b.wins - a.wins || a.played - b.played || a.display_name.localeCompare(b.display_name));
+  // Standings within the event: points for wins/draws/byes, then opponents' win rate, wins, ELO
+  const evGames = pods.filter(p => p.game_id && p.game_status === 'confirmed').map(p => ({ winner_id: p.winner_id, players: p.players.map(x => x.user_id) }));
+  const elo = await eloMap(db);
+  const table = computeStandings(evGames, byeRows.map(b => b.user_id), { points: await pointsSettings(db), elo });
+  const names = new Map([...entrants.map(x => [x.user_id, x.display_name]), ...pp.map(x => [x.user_id, x.display_name])]);
+  const seen = new Set(table.map(r => r.user_id));
+  const standings = [...table, ...entrants.filter(x => !seen.has(x.user_id) && !x.dropped).map(x => ({ user_id: x.user_id, points: 0, games: 0, wins: 0, losses: 0, draws: 0, byes: 0, omw: null, elo: elo.get(x.user_id) ?? START_ELO }))]
+    .map(r => ({ ...r, display_name: names.get(r.user_id) || '?', played: r.games }));
   return { event: e, entrants, rounds, standings, cycle };
 }
 
 // Writes planned rounds (from planCycle) for an event in as few D1 calls as possible.
-async function saveRounds(db, eventId, plan, seeding, firstRoundNo, extra = []) {
+async function saveRounds(db, eventId, plan, seeding, firstRoundNo, extra = [], { recordByes = false } = {}) {
   const stmts = [...extra];
   plan.forEach((round, i) => {
     const no = firstRoundNo + i;
     const roundRef = `(SELECT id FROM rounds WHERE event_id = ${+eventId} AND round_no = ${+no})`;
     stmts.push(stmt(db, 'INSERT INTO rounds (event_id, round_no, seeding) VALUES (?,?,?)', eventId, no, seeding));
+    if (recordByes) for (const uid of round.byes || []) stmts.push(stmt(db, `INSERT INTO event_byes (round_id, user_id) VALUES (${roundRef}, ?)`, +uid));
     round.pods.forEach((pod, j) => {
       stmts.push(stmt(db, `INSERT INTO pods (round_id, pod_no) VALUES (${roundRef}, ?)`, j + 1));
       const podRef = `(SELECT id FROM pods WHERE round_id = ${roundRef} AND pod_no = ${j + 1})`;
@@ -669,7 +835,7 @@ async function meetingWeights(db, onDate, excludeEventId = 0) {
   return pairWeights([...games, ...unplayed], onDate);
 }
 
-route('GET', '/api/events', async ({ env }) => json(await all(env.DB, `SELECT e.*,
+route('GET', '/api/events', async ({ env }) => json(await all(env.DB, `SELECT e.*, (SELECT display_name FROM users WHERE id = e.winner_id) AS winner_name,
     (SELECT COUNT(*) FROM event_entrants WHERE event_id = e.id AND dropped = 0) AS entrants,
     (SELECT COUNT(*) FROM rounds WHERE event_id = e.id) AS rounds
   FROM events e WHERE e.kind = 'event' ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, COALESCE(starts_at, created_at) DESC`)));
@@ -679,8 +845,11 @@ route('GET', '/api/events/:id', async ({ env, params }) => json(await eventDetai
 route('POST', '/api/events', async ({ env, user, body }) => {
   const name = str(body.name, 80); need(name, 400, 'Name the event');
   need(!body.starts_at || isDate(body.starts_at), 400, 'Date must be YYYY-MM-DD');
-  const r = await run(env.DB, 'INSERT INTO events (name, format, starts_at, notes, created_by) VALUES (?,?,?,?,?)',
-    name, body.format === 'knockout' ? 'knockout' : 'pods', str(body.starts_at, 10) || null, str(body.notes, 4000), user.id);
+  const swiss = body.format === 'swiss';
+  const roundsPlanned = swiss ? Math.min(10, Math.max(1, intOrNull(body.rounds_planned) || 3)) : null;
+  const r = await run(env.DB, 'INSERT INTO events (name, format, starts_at, notes, created_by, swiss, rounds_planned, top_cut) VALUES (?,?,?,?,?,?,?,?)',
+    name, body.format === 'knockout' ? 'knockout' : 'pods', str(body.starts_at, 10) || null, str(body.notes, 4000), user.id,
+    swiss ? 1 : 0, roundsPlanned, swiss && body.top_cut ? 1 : 0);
   const id = r.meta.last_row_id;
   const uids = Array.isArray(body.user_ids) ? body.user_ids.map(intOrNull).filter(Boolean).slice(0, 200) : [];
   if (uids.length) await env.DB.batch(uids.map(uid => stmt(env.DB,
@@ -689,12 +858,25 @@ route('POST', '/api/events', async ({ env, user, body }) => {
   return json({ id });
 }, { admin: true });
 
-route('PUT', '/api/events/:id', async ({ env, params, body }) => {
-  const e = await one(env.DB, 'SELECT * FROM events WHERE id = ?', params.id); need(e, 404, 'Event not found');
+route('PUT', '/api/events/:id', async ({ env, user, params, body }) => {
+  const db = env.DB;
+  const e = await one(db, 'SELECT * FROM events WHERE id = ?', params.id); need(e, 404, 'Event not found');
   need(body.starts_at === undefined || !body.starts_at || isDate(body.starts_at), 400, 'Date must be YYYY-MM-DD');
-  await run(env.DB, 'UPDATE events SET name = ?, status = ?, starts_at = ?, notes = ? WHERE id = ?',
-    str(body.name, 80) || e.name, ['open', 'running', 'finished'].includes(body.status) ? body.status : e.status,
-    body.starts_at === undefined ? e.starts_at : (str(body.starts_at, 10) || null), str(body.notes ?? e.notes, 4000), e.id);
+  // Declaring a champion (winner_id) finishes the event unless a status is given; null/'' clears it
+  let winner = e.winner_id;
+  if (body.winner_id !== undefined) {
+    winner = intOrNull(body.winner_id);
+    if (winner) need(await one(db, 'SELECT id FROM users WHERE id = ?', winner), 400, 'That player does not exist');
+  }
+  const status = ['open', 'running', 'finished'].includes(body.status) ? body.status : (body.winner_id !== undefined && winner ? 'finished' : e.status);
+  await run(db, 'UPDATE events SET name = ?, status = ?, starts_at = ?, notes = ?, winner_id = ?, winner_note = ? WHERE id = ?',
+    str(body.name, 80) || e.name, status, body.starts_at === undefined ? e.starts_at : (str(body.starts_at, 10) || null),
+    str(body.notes ?? e.notes, 4000), winner, str(body.winner_note ?? e.winner_note ?? '', 300), e.id);
+  if (body.winner_id !== undefined && winner !== e.winner_id) {
+    const w = winner ? await one(db, 'SELECT display_name FROM users WHERE id = ?', winner) : null;
+    await audit(db, user.id, 'event_champion', `${e.name}: ${w ? w.display_name : 'cleared'}`);
+    if (w) await postToDiscord(env, `🏆 **${w.display_name}** wins **${e.name}**!${body.winner_note ? ' ' + str(body.winner_note, 300) : ''}`);
+  }
   return json({ ok: true });
 }, { admin: true });
 
@@ -742,14 +924,47 @@ route('DELETE', '/api/events/:id/entrants/:uid', async ({ env, user, params }) =
   return json({ ok: true });
 });
 
+// Swiss tournament rounds: pods of four grouped by event points (ELO splits ties, and seeds round 1),
+// byes to the lowest-ranked player who hasn't had one, then an optional top-4 final.
+async function swissRound(env, detail, last) {
+  const db = env.DB, e = detail.event;
+  const swissDone = detail.rounds.filter(r => r.seeding === 'swiss').length;
+  if (detail.rounds.some(r => r.seeding === 'final')) throw new HttpError(400, 'The final has been played — declare or confirm the champion');
+  const elo = await eloMap(db);
+  if (swissDone >= (e.rounds_planned || 3)) {
+    need(e.top_cut, 400, `All ${e.rounds_planned} Swiss rounds are done. The leader on points is your champion — declare them in the console`);
+    const top = detail.standings.filter(r => r.games + r.byes > 0).slice(0, 4).map(r => r.user_id);
+    need(top.length >= 2, 400, 'Not enough players with results for a final');
+    await saveRounds(db, e.id, [{ pods: [shuffle(top)], byes: [] }], 'final', (last?.round_no || 0) + 1);
+    return json({ round_no: (last?.round_no || 0) + 1, final: true });
+  }
+  const players = detail.entrants.filter(x => !x.dropped).map(x => x.user_id);
+  need(players.length >= 3, 400, 'A Swiss round needs at least 3 players');
+  const pts = new Map(detail.standings.map(r => [r.user_id, r.points]));
+  const level = new Map(players.map(p => [p, (pts.get(p) || 0) + ((elo.get(p) ?? START_ELO) - START_ELO) / 200]));
+  const byeRank = new Map(players.map(p => [p, (pts.get(p) || 0) * 1000 + (elo.get(p) ?? START_ELO)])); // lowest first
+  const byeCounts = new Map();
+  for (const r of detail.rounds) for (const b of r.byes || []) byeCounts.set(b.user_id, (byeCounts.get(b.user_id) || 0) + 1);
+  const W = new Map(); // avoid repeat pod-mates within the tournament
+  for (const r of detail.rounds) for (const p of r.pods) for (const a of p.players) for (const b of p.players)
+    if (a.user_id < b.user_id) { const k = pairKey(a.user_id, b.user_id); W.set(k, (W.get(k) || 0) + 1); }
+  const plan = planCycle({ players, mode: 'byes', pairing: 'swiss', weights: W, level, byeRank, byeCounts });
+  need(plan[0].pods.length, 400, 'Not enough players for a pod');
+  const roundNo = (last?.round_no || 0) + 1;
+  const extra = e.status === 'open' ? [stmt(db, `UPDATE events SET status = 'running' WHERE id = ?`, e.id)] : [];
+  await saveRounds(db, e.id, plan, 'swiss', roundNo, extra, { recordByes: true });
+  return json({ round_no: roundNo, sitting_out: plan[0].byes });
+}
+
 route('POST', '/api/events/:id/rounds', async ({ env, params, body }) => {
   const db = env.DB;
   const detail = await eventDetail(db, params.id);
   need(detail.event.kind === 'event', 400, 'Weekly pods are made from the Pods page');
   const settings = await getSettings(db);
-  const seeding = ['random', 'balanced', 'swiss', 'winners'].includes(body.seeding) ? body.seeding : 'random';
   const last = detail.rounds[detail.rounds.length - 1];
   if (last) need(last.pods.every(p => p.game_id), 400, `Round ${last.round_no} still has pods without a result`);
+  if (detail.event.swiss) return swissRound(env, detail, last);
+  const seeding = ['random', 'balanced', 'level', 'swiss', 'winners'].includes(body.seeding) ? body.seeding : 'random';
   let players;
   if (seeding === 'winners') {
     need(last, 400, 'There is no previous round to advance winners from');
@@ -773,8 +988,11 @@ route('POST', '/api/events/:id/rounds', async ({ env, params, body }) => {
     const W = new Map();
     for (const r of detail.rounds) for (const p of r.pods) for (const a of p.players) for (const b of p.players)
       if (a.user_id < b.user_id) { const k = pairKey(a.user_id, b.user_id); W.set(k, (W.get(k) || 0) + 1); }
-    const winrates = new Map((await playerStats(db)).filter(s => s.games).map(s => [s.id, s.winrate]));
-    plan = planCycle({ players, mode: seeding === 'winners' ? 'fill' : settings.pod_mode, pairing: seeding === 'balanced' ? 'balanced' : 'mix', weights: W, winrates });
+    const elo = await eloMap(db);
+    const winrates = new Map(players.map(p => [p, ((elo.get(p) ?? START_ELO) - START_ELO) / 400]));
+    const level = new Map(players.map(p => [p, ((elo.get(p) ?? START_ELO) - START_ELO) / 100]));
+    plan = planCycle({ players, mode: seeding === 'winners' ? 'fill' : settings.pod_mode,
+      pairing: seeding === 'balanced' ? 'balanced' : seeding === 'level' ? 'level' : 'mix', weights: W, winrates, level });
     need(plan[0].pods.length, 400, 'Need at least 3 players for a pod');
   }
   const roundNo = (last?.round_no || 0) + 1;
@@ -827,7 +1045,7 @@ route('POST', '/api/pods/:id/result', async ({ env, user, params, body }) => {
   const decks = body.decks && typeof body.decks === 'object' ? body.decks : {};
   const players = members.map(uid => ({ user_id: uid, deck_id: decks[uid] ?? entrants.get(uid) ?? null }));
   const gameId = await createGame(env, user, { ...body, players, table_link: body.table_link || pod.table_link }, pod.id);
-  await refreshGameStatus(env.DB, gameId);
+  await refreshGameStatus(env, gameId);
   const linked = await one(env.DB, 'SELECT game_id FROM pods WHERE id = ?', pod.id);
   if (linked.game_id !== gameId) { // someone else reported at the same moment — keep theirs
     await run(env.DB, 'DELETE FROM games WHERE id = ?', gameId);
@@ -842,7 +1060,10 @@ const SETTING_RULES = {
   cycle_anchor: (v) => isDate(v),
   rounds_per_cycle: (v) => ['1', '2', '3'].includes(String(v)),
   pod_mode: (v) => ['fill', 'byes'].includes(v),
-  pairing: (v) => ['mix', 'balanced'].includes(v),
+  pairing: (v) => ['mix', 'balanced', 'level', 'swiss'].includes(v),
+  points_win: (v) => /^(10|[0-9])$/.test(String(v)),
+  points_draw: (v) => /^(10|[0-9])$/.test(String(v)),
+  points_bye: (v) => /^(10|[0-9])$/.test(String(v)),
   auto_generate: (v) => ['0', '1'].includes(String(v)),
 };
 async function getSettings(db) {
@@ -854,17 +1075,24 @@ const fmtDay = (d) => new Date(d + 'T12:00:00Z').toLocaleDateString('en-GB', { d
 const cycleName = (w) => `Pods ${fmtDay(w.starts_on)} – ${fmtDay(w.ends_on)}`;
 
 async function cyclePlan(db, settings, window) {
-  const [players, byeRows, stats, weights] = await Promise.all([
+  const [players, byeRows, elo, weights, season] = await Promise.all([
     all(db, `SELECT u.id, u.display_name FROM users u WHERE u.active = 1 AND u.in_rotation = 1
       AND NOT EXISTS (SELECT 1 FROM availability a WHERE a.user_id = u.id AND a.starts_on = ? AND a.available = 0)`, window.starts_on),
     all(db, 'SELECT user_id, COUNT(*) AS n FROM cycle_byes GROUP BY user_id'),
-    playerStats(db),
+    eloMap(db),
     meetingWeights(db, window.starts_on),
+    currentSeason(db),
   ]);
+  const ids = players.map(p => p.id);
+  const e = (p) => ((elo.get(p) ?? START_ELO) - START_ELO);
+  // Season points (reset each season) drive Swiss pairing; ELO (carries over) levels or balances pods
+  const pts = settings.pairing === 'swiss' ? new Map((await seasonStandings(db, season, elo)).map(r => [r.user_id, r.points])) : new Map();
+  const level = new Map(ids.map(p => [p, settings.pairing === 'swiss' ? (pts.get(p) || 0) / 3 + e(p) / 200 : e(p) / 100]));
   const plan = planCycle({
-    players: players.map(p => p.id), rounds: settings.rounds_per_cycle, mode: settings.pod_mode, pairing: settings.pairing,
+    players: ids, rounds: settings.rounds_per_cycle, mode: settings.pod_mode, pairing: settings.pairing,
     weights, byeCounts: new Map(byeRows.map(r => [r.user_id, r.n])),
-    winrates: new Map(stats.filter(s => s.games >= 3).map(s => [s.id, s.winrate])),
+    winrates: new Map(ids.map(p => [p, e(p) / 400])), level,
+    byeRank: settings.pairing === 'swiss' ? new Map(ids.map(p => [p, (pts.get(p) || 0) * 1000 + e(p)])) : null,
   });
   return { players, plan };
 }
@@ -908,6 +1136,16 @@ async function generateCycle(env, { startsOn, byUser = null, replace = false }) 
   return { cycle: await one(db, 'SELECT * FROM cycles WHERE id = ?', cycle.id), created: true, plan, players };
 }
 
+async function postToDiscord(env, content) {
+  if (!env.DISCORD_WEBHOOK_URL) return;
+  const res = await fetch(env.DISCORD_WEBHOOK_URL, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    // allowed_mentions empty: a display name like "@everyone" can never ping the server
+    body: JSON.stringify({ content: String(content).slice(0, 2000), allowed_mentions: { parse: [] }, username: (env.LEAGUE_NAME || 'Progression League').slice(0, 80) }),
+  }).catch((e) => ({ ok: false, status: String(e) }));
+  if (!res.ok) console.log(JSON.stringify({ event: 'discord_post_failed', status: res.status }));
+}
+
 async function postPodsToDiscord(env, cycleId) {
   if (!env.DISCORD_WEBHOOK_URL) return;
   const db = env.DB;
@@ -922,12 +1160,7 @@ async function postPodsToDiscord(env, cycleId) {
   const byes = [...new Set((c && d.cycle?.byes || []).map(b => b.display_name))];
   if (byes.length) lines.push(`Sitting out: ${byes.join(', ')}`);
   if (env.SITE_URL) lines.push(`Set up your table and report results: ${env.SITE_URL.replace(/\/$/, '')}/#/pods`);
-  const res = await fetch(env.DISCORD_WEBHOOK_URL, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    // allowed_mentions empty: a display name like "@everyone" can never ping the server
-    body: JSON.stringify({ content: lines.join('\n').slice(0, 2000), allowed_mentions: { parse: [] }, username: (env.LEAGUE_NAME || 'Progression League').slice(0, 80) }),
-  }).catch((e) => ({ ok: false, status: String(e) }));
-  if (!res.ok) console.log(JSON.stringify({ event: 'discord_post_failed', status: res.status }));
+  await postToDiscord(env, lines.join('\n'));
 }
 
 async function closeEndedCycles(db) {
@@ -1055,6 +1288,7 @@ route('POST', '/api/bans', async ({ env, user, body }) => {
     card, action, str(body.category, 30) || 'progressive', str(body.reason, 500), intOrNull(body.chosen_by), intOrNull(body.for_user),
     /^\d{4}-\d{2}$/.test(body.month || '') ? body.month : today().slice(0, 7));
   await audit(env.DB, user.id, 'ban_' + action, card);
+  if (action === 'pick') await bumpPoolEpoch(env.DB, intOrNull(body.for_user)); else await bumpBanEpoch(env.DB);
   return json({ id: r.meta.last_row_id });
 }, { admin: true });
 
@@ -1062,6 +1296,7 @@ route('DELETE', '/api/bans/:id', async ({ env, user, params }) => {
   const b = await one(env.DB, 'SELECT * FROM bans WHERE id = ?', params.id); need(b, 404, 'Not found');
   await run(env.DB, 'DELETE FROM bans WHERE id = ?', b.id);
   await audit(env.DB, user.id, 'ban_history_delete', `${b.action} ${b.card_name}`);
+  if (b.action === 'pick' && b.for_user) await bumpPoolEpoch(env.DB, b.for_user); else await bumpBanEpoch(env.DB);
   return json({ ok: true });
 }, { admin: true });
 
@@ -1094,6 +1329,122 @@ route('POST', '/api/cards', async ({ body, ctx }) => {
   ctx.waitUntil(cache.put(cacheReq, response.clone()));
   return response;
 }, { public: true });
+
+// ---- seasons
+route('GET', '/api/seasons', async ({ env }) => {
+  const db = env.DB;
+  const [seasons, elo] = await Promise.all([
+    all(db, `SELECT s.*, u.display_name AS champion_name FROM seasons s LEFT JOIN users u ON u.id = s.champion_id ORDER BY s.starts_on DESC`),
+    eloMap(db),
+  ]);
+  const cur = seasons.find(x => !x.ends_on) || null;
+  const users = await all(db, 'SELECT id, display_name, avatar_card FROM users WHERE active = 1');
+  const ratings = users.map(u => ({ id: u.id, user_id: u.id, display_name: u.display_name, avatar_card: u.avatar_card, elo: elo.get(u.id) ?? START_ELO, rated: elo.has(u.id) }))
+    .sort((a, b) => b.elo - a.elo);
+  return json({ seasons, current: cur, standings: cur ? await withPlayers(db, await seasonStandings(db, cur, elo)) : [], ratings, points: await pointsSettings(db) });
+});
+
+route('GET', '/api/seasons/:id', async ({ env, params }) => {
+  const db = env.DB;
+  const s = await one(db, `SELECT s.*, u.display_name AS champion_name FROM seasons s LEFT JOIN users u ON u.id = s.champion_id WHERE s.id = ?`, params.id);
+  need(s, 404, 'Season not found');
+  return json({ season: s, standings: await withPlayers(db, await seasonStandings(db, s)) });
+});
+
+route('PUT', '/api/seasons/:id', async ({ env, user, params, body }) => {
+  const db = env.DB;
+  const s = await one(db, 'SELECT * FROM seasons WHERE id = ?', params.id); need(s, 404, 'Season not found');
+  need(body.starts_on === undefined || isDate(body.starts_on), 400, 'Start must be a date');
+  need(body.ends_on === undefined || body.ends_on === null || body.ends_on === '' || isDate(body.ends_on), 400, 'End must be a date');
+  const champ = body.champion_id === undefined ? s.champion_id : intOrNull(body.champion_id);
+  await run(db, 'UPDATE seasons SET name = ?, starts_on = ?, ends_on = ?, champion_id = ? WHERE id = ?',
+    str(body.name, 60) || s.name, body.starts_on || s.starts_on, body.ends_on === undefined ? s.ends_on : (body.ends_on || null), champ, s.id);
+  if (champ !== s.champion_id) {
+    const w = champ ? await one(db, 'SELECT display_name FROM users WHERE id = ?', champ) : null;
+    await audit(db, user.id, 'season_champion', `${s.name}: ${w ? w.display_name : 'cleared'}`);
+    if (w) await postToDiscord(env, `🏆 **${w.display_name}** is the champion of **${s.name}**!`);
+  }
+  return json({ ok: true });
+}, { admin: true });
+
+route('POST', '/api/seasons', async ({ env, user, body }) => {
+  await startSeason(env, { name: str(body.name, 60) || null, block: str(body.league_block, 40) || null, byUser: user.id });
+  return json({ ok: true });
+}, { admin: true });
+
+// ---- releases (league blocks of sets)
+route('GET', '/api/releases', async ({ env }) => {
+  const db = env.DB;
+  const sets = await all(db, 'SELECT code, name, release_date, boosters, league_block, league_release, released, sort_order FROM sets ORDER BY sort_order');
+  const blocks = [];
+  for (const s of sets.filter(x => x.league_block)) {
+    let b = blocks.find(x => x.name === s.league_block);
+    if (!b) blocks.push(b = { name: s.league_block, league_release: s.league_release, sets: [] });
+    b.sets.push(s);
+  }
+  for (const b of blocks) { b.open = b.sets.every(s => s.released); b.partly = !b.open && b.sets.some(s => s.released); }
+  return json({ blocks, unassigned: sets.filter(x => !x.league_block) });
+});
+
+route('PUT', '/api/releases/:block', async ({ env, user, params, body }) => {
+  const db = env.DB, block = params.block;
+  const sets = await all(db, 'SELECT code, name FROM sets WHERE league_block = ? ORDER BY sort_order', block);
+  need(sets.length, 404, 'No release with that name');
+  const stmts = [];
+  if (body.released !== undefined) stmts.push(stmt(db, 'UPDATE sets SET released = ? WHERE league_block = ?', body.released ? 1 : 0, block));
+  if (body.league_release !== undefined) {
+    need(!body.league_release || /^\d{4}-\d{2}$/.test(body.league_release), 400, 'Month must be YYYY-MM');
+    stmts.push(stmt(db, 'UPDATE sets SET league_release = ? WHERE league_block = ?', body.league_release || null, block));
+  }
+  if (body.rename !== undefined) {
+    const name = str(body.rename, 40); need(name, 400, 'Give the release a name');
+    stmts.push(stmt(db, 'UPDATE sets SET league_block = ? WHERE league_block = ?', name, block));
+  }
+  if (body.remove_codes) for (const c of [].concat(body.remove_codes).slice(0, 50))
+    stmts.push(stmt(db, 'UPDATE sets SET league_block = NULL, league_release = NULL, released = 0 WHERE code = ? AND league_block = ?', str(c, 10).toUpperCase(), block));
+  if (stmts.length) await db.batch(stmts);
+  await audit(db, user.id, 'release_change', `${block}: ${JSON.stringify(Object.fromEntries(Object.entries(body).filter(([k]) => ['released', 'league_release', 'rename'].includes(k))))}`);
+  // Opening a release for the first time starts its season (re-opening an old one doesn't)
+  const hadSeason = await one(db, 'SELECT 1 AS x FROM seasons WHERE league_block = ?', block);
+  if (body.released === true && !hadSeason && body.new_season !== false) await startSeason(env, { block, byUser: user.id });
+  if (body.released === true) await postToDiscord(env, `📦 **${block}** is open! Open your boosters in Draftmancer and submit your pools:\n${sets.map(s => s.name).join(', ')}${env.SITE_URL ? `\n${env.SITE_URL.replace(/\/$/, '')}/#/pool` : ''}`);
+  return json({ ok: true });
+}, { admin: true });
+
+route('POST', '/api/releases', async ({ env, user, body }) => {
+  const db = env.DB;
+  const name = str(body.name, 40); need(name, 400, 'Give the release a name');
+  need(!body.league_release || /^\d{4}-\d{2}$/.test(body.league_release), 400, 'Month must be YYYY-MM');
+  const codes = [].concat(body.codes || []).map(c => str(c, 10).toUpperCase()).filter(Boolean).slice(0, 50);
+  need(codes.length, 400, 'Pick at least one set');
+  const found = await all(db, `SELECT code FROM sets WHERE code IN (${codes.map(() => '?').join(',')})`, ...codes);
+  need(found.length === codes.length, 400, 'One of those sets does not exist');
+  await db.batch(codes.map(c => stmt(db, 'UPDATE sets SET league_block = ?, league_release = ?, released = ? WHERE code = ?', name, body.league_release || null, body.released ? 1 : 0, c)));
+  await audit(db, user.id, 'release_create', `${name}: ${codes.join(', ')}`);
+  return json({ ok: true });
+}, { admin: true });
+
+// ---- organiser console: everything waiting on an organiser, in one call
+route('GET', '/api/admin/console', async ({ env }) => {
+  const db = env.DB;
+  const openPodWhere = `FROM pods p JOIN rounds r ON r.id = p.round_id JOIN events e ON e.id = r.event_id WHERE p.game_id IS NULL AND e.status != 'finished'`;
+  const [pools, attention, pods, seats, counts] = await Promise.all([
+    all(db, `SELECT p.id, p.user_id, u.display_name, p.set_code, s.name AS set_name, s.boosters, p.card_count, p.created_at,
+        (SELECT COUNT(*) FROM pool_submissions x WHERE x.user_id = p.user_id AND x.set_code = p.set_code AND x.id != p.id AND x.status != 'rejected') AS others_for_set
+      FROM pool_submissions p JOIN users u ON u.id = p.user_id JOIN sets s ON s.code = p.set_code WHERE p.status = 'pending' ORDER BY p.created_at LIMIT 100`),
+    gamesList(db, `WHERE g.status IN ('pending','disputed')`, [], 60),
+    all(db, `SELECT p.id, p.pod_no, p.table_link, r.round_no, e.id AS event_id, e.name AS event_name, e.kind ${openPodWhere} ORDER BY e.id DESC, r.round_no, p.pod_no LIMIT 80`),
+    all(db, `SELECT pp.pod_id, pp.user_id, pp.seat, u.display_name FROM pod_players pp JOIN users u ON u.id = pp.user_id
+      WHERE pp.pod_id IN (SELECT p.id ${openPodWhere}) ORDER BY pp.seat`),
+    one(db, `SELECT (SELECT COUNT(*) FROM users WHERE active = 1) AS players, (SELECT COUNT(*) FROM events WHERE status != 'finished' AND kind = 'event') AS events,
+      (SELECT COUNT(*) FROM bans WHERE category != 'starting') AS ban_changes, (SELECT COUNT(*) FROM sets WHERE released = 1) AS sets_open`),
+  ]);
+  for (const p of pods) p.players = seats.filter(x => x.pod_id === p.id);
+  // Current decks with cards outside the owner's verified pool, or banned cards
+  const current = await decksList(db, `WHERE d.status = 'current'`, [], 300);
+  const flagged = current.filter(d => d.flags && !d.flags.legal);
+  return json({ pools, games: attention, pods, counts, flagged, unchecked: current.filter(d => !d.flags).length });
+}, { admin: true });
 
 // ---- admin
 route('GET', '/api/admin/users', async ({ env }) => json(await all(env.DB,

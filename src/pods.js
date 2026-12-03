@@ -5,6 +5,7 @@
 const DAY = 86400000;
 const BALANCE_WEIGHT = 20;     // how much spreading win rates matters against avoiding repeat opponents
 const SAME_CYCLE_WEIGHT = 5;   // pairs already together in an earlier round of this cycle
+const LEVEL_WEIGHT = 1;        // 'level' / 'swiss': how strongly pods cluster players with similar values
 export const DEFAULT_BUDGET = 12000; // pod-score evaluations; keeps generation well inside 10 ms CPU
 
 export const defaultRng = () => {
@@ -58,6 +59,11 @@ function podCost(pod, W, ctx) {
     const d = s / pod.length - ctx.avg;
     c += BALANCE_WEIGHT * d * d * pod.length;
   }
+  if (ctx.level) { // keep similar players together: variance of their values within the pod
+    let s = 0; for (const p of pod) s += ctx.level.get(p) ?? 0;
+    const m = s / pod.length;
+    for (const p of pod) { const d = (ctx.level.get(p) ?? 0) - m; c += LEVEL_WEIGHT * d * d; }
+  }
   return c;
 }
 
@@ -80,13 +86,20 @@ function snakeOrder(players, sizes, wr, avg) {
 }
 
 /** Arrange players into pods of the given sizes, minimising total cost within a fixed evaluation budget. */
-export function optimisePods(players, sizes, W, { pairing = 'mix', winrates = new Map(), rng = defaultRng, budget = DEFAULT_BUDGET } = {}) {
+/**
+ * pairing: 'mix' (avoid repeat opponents), 'balanced' (also spread `winrates` across pods),
+ * 'level' / 'swiss' (also group players with similar `level` values — ELO, or Swiss points).
+ */
+export function optimisePods(players, sizes, W, { pairing = 'mix', winrates = new Map(), level = null, rng = defaultRng, budget = DEFAULT_BUDGET } = {}) {
   if (!sizes.length) return [];
   const known = players.map((p) => winrates.get(p)).filter((x) => x != null);
-  const ctx = { balanced: pairing === 'balanced', wr: winrates, avg: known.length ? known.reduce((a, b) => a + b, 0) / known.length : 0.25 };
+  const ctx = { balanced: pairing === 'balanced', wr: winrates, avg: known.length ? known.reduce((a, b) => a + b, 0) / known.length : 0.25,
+    level: (pairing === 'level' || pairing === 'swiss') && level ? level : null };
   let evals = 0, best = null, bestCost = Infinity, restart = 0;
   while (evals < budget) {
-    const pods = restart === 0 && ctx.balanced ? snakeOrder(players, sizes, ctx.wr, ctx.avg) : chunk(shuffle(players, rng), sizes);
+    const pods = restart === 0 && ctx.balanced ? snakeOrder(players, sizes, ctx.wr, ctx.avg)
+      : restart === 0 && ctx.level ? chunk([...players].sort((a, b) => (ctx.level.get(b) ?? 0) - (ctx.level.get(a) ?? 0)), sizes)
+      : chunk(shuffle(players, rng), sizes);
     restart++;
     const costs = pods.map((p) => podCost(p, W, ctx)); evals += pods.length;
     let improved = true;
@@ -104,7 +117,7 @@ export function optimisePods(players, sizes, W, { pairing = 'mix', winrates = ne
     }
     const total = costs.reduce((x, y) => x + y, 0);
     if (total < bestCost - 1e-9) { bestCost = total; best = pods.map((p) => [...p]); }
-    if (bestCost === 0 && !ctx.balanced) break; // can't do better than no repeats at all
+    if (bestCost === 0 && !ctx.balanced && !ctx.level) break; // can't do better than no repeats at all
     if (pods.length === 1) break;              // only one possible arrangement
   }
   return best.map((p) => shuffle(p, rng));     // random turn order
@@ -116,17 +129,18 @@ export function optimisePods(players, sizes, W, { pairing = 'mix', winrates = ne
  * byeCounts: Map<userId, byes so far>
  * returns [{ pods: [[ids]], byes: [ids] }]
  */
-export function planCycle({ players, rounds = 1, mode = 'fill', pairing = 'mix', weights = new Map(), byeCounts = new Map(), winrates = new Map(), rng = defaultRng, budget = DEFAULT_BUDGET }) {
+// byeRank: lower = first in line for a bye among players with equally few byes (Swiss: the lowest-ranked player)
+export function planCycle({ players, rounds = 1, mode = 'fill', pairing = 'mix', weights = new Map(), byeCounts = new Map(), winrates = new Map(), level = null, byeRank = null, rng = defaultRng, budget = DEFAULT_BUDGET }) {
   const W = new Map(weights);
   const byes = new Map(byeCounts);
   const out = [];
   for (let r = 0; r < rounds; r++) {
     const { sizes, sitOut } = podSizes(players.length, mode);
     // Fewest byes so far sit out first; ties broken at random
-    const order = shuffle(players, rng).sort((a, b) => (byes.get(a) || 0) - (byes.get(b) || 0));
+    const order = shuffle(players, rng).sort((a, b) => (byes.get(a) || 0) - (byes.get(b) || 0) || (byeRank ? (byeRank.get(a) ?? 0) - (byeRank.get(b) ?? 0) : 0));
     const sitting = sizes.length ? order.slice(0, sitOut) : [...players];
     const playing = players.filter((p) => !sitting.includes(p));
-    const pods = optimisePods(playing, sizes, W, { pairing, winrates, rng, budget: Math.floor(budget / rounds) });
+    const pods = optimisePods(playing, sizes, W, { pairing, winrates, level, rng, budget: Math.floor(budget / rounds) });
     for (const p of sitting) byes.set(p, (byes.get(p) || 0) + 1);
     for (const pod of pods) for (let i = 0; i < pod.length; i++) for (let j = i + 1; j < pod.length; j++) {
       const k = pairKey(pod[i], pod[j]); W.set(k, (W.get(k) || 0) + SAME_CYCLE_WEIGHT);
