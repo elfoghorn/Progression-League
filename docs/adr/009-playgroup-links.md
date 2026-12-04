@@ -1,7 +1,7 @@
 # ADR-009: Playgroup Live integration by shared lobby links
 
 ## Status
-Accepted — 3 Dec 2026
+Accepted — 3 Dec 2026. Partly superseded by [ADR-012](012-playgroup-api.md): lobbies and results now go through Playgroup's public API when it is connected. Pasting a link still works as a fallback.
 
 ## Context
 Games are played on Playgroup Live. Lobbies are created at `playgroup.gg/live_sessions/new` and shared by link. We found no documented API for a third-party site to create lobbies.

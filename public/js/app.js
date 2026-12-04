@@ -219,7 +219,7 @@ function deckTile(d) {
 const state = { user: null, league: { name: 'Progression League' }, dash: null };
 async function loadMe() {
   const r = await api('GET', '/me');
-  state.user = r.user; state.league = r.league;
+  state.user = r.user; state.league = r.league; state.playgroup = r.playgroup;
   $('#league-name').textContent = r.league.name; document.title = r.league.name;
 }
 function renderNav(path) {
@@ -261,7 +261,17 @@ pages.dashboard = async () => {
             <span class="code">${s.code}</span><span>${s.name.replace(/\s*\(.*\)/, '')}</span></a>`)}</div></div>`; })}
       </div>`;
   const nextLine = next ? html`${next.league_block} ${next.league_release ? `arrives ${monthFmt(next.league_release)}` : 'is next'} with ${nextBlock.map((s) => s.name).join(', ')}.` : '';
+  const pgAsk = state.playgroup?.enabled && !state.playgroup.linked ? html`<section class="panel alert section">
+      <h2 style="margin-top:0">Link your Playgroup account</h2>
+      <p>League games are played on Playgroup.gg, and results log themselves once your account is linked.</p>
+      <ol style="margin:0 0 .8rem 1.2rem;padding:0">
+        ${state.playgroup.invite_url ? html`<li><a href="${state.playgroup.invite_url}" target="_blank" rel="noopener">Join the league's playgroup</a>.</li>` : html`<li>Ask an organiser for the league playgroup's join link.</li>`}
+        <li>Put your Playgroup username on <a href="#/me">your profile</a>.</li></ol>
+      ${state.playgroup.taken ? html`<p class="muted"><small>Your profile says <b>${state.playgroup.name}</b>, but another player has already linked that Playgroup account. Check it's yours, or ask an organiser.</small></p>`
+        : state.playgroup.name ? html`<p class="muted"><small>Your profile says <b>${state.playgroup.name}</b>, but that isn't in the playgroup yet. Check the spelling, or join first.</small></p>` : ''}
+    </section>` : '';
   main.innerHTML = String(html`
+    ${pgAsk}
     ${myPod ? html`<section class="section">
       <div class="head-row"><h1>Pod ${myPod.pod_no} · your table</h1>
         <span class="muted">${rangeFmt(cur.starts_on, cur.ends_on)} · ${plural(cur.days_left, 'day')} to play</span></div>
@@ -453,7 +463,9 @@ pages.me = async () => {
       <div class="fields">
         <div class="field"><label>Display name</label><input name="display_name" value="${u.display_name}" maxlength="48" required></div>
         <div class="field"><label>Profile picture card <span class="hint">— any card name, we use its art</span></label><input name="avatar_card" value="${u.avatar_card}" placeholder="e.g. Lord of the Pit"></div>
-        <div class="field"><label>Playgroup.gg username</label><input name="playgroup_name" value="${u.playgroup_name}"></div>
+        <div class="field"><label for="pf-pg">Playgroup.gg username</label><input id="pf-pg" name="playgroup_name" value="${u.playgroup_name}" autocomplete="off">
+          ${state.playgroup?.enabled ? html`<small class="muted">${state.playgroup.linked ? html`<span class="diff-add"><b>Linked.</b></span> Your Playgroup games are logged automatically.`
+            : html`Links your account so your games log themselves.${state.playgroup.invite_url ? html` <a href="${state.playgroup.invite_url}" target="_blank" rel="noopener">Join the league's playgroup</a> first.` : ''}`}</small>` : ''}</div>
         <div class="field"><label>Discord name</label><input name="discord_name" value="${u.discord_name}"></div>
       </div>
       <div class="field"><label>Cube Cobra link <span class="hint">— your league card pool</span></label><input name="cube_url" type="url" value="${u.cube_url}" placeholder="https://cubecobra.com/cube/list/…"></div>
@@ -470,7 +482,11 @@ pages.me = async () => {
     </div></div>`);
   const prev = () => { const n = $('[name=avatar_card]').value.trim(); if (n) getCard(n).then((c) => { if (imgOf(c, 'art_crop')) $('#av-prev').src = imgOf(c, 'art_crop'); }); };
   $('[name=avatar_card]').addEventListener('change', prev); prev();
-  onSubmit($('#profile'), async (f) => { await api('PUT', '/me', f); await loadMe(); toast('Profile saved'); location.hash = '#/player/' + state.user.id; });
+  onSubmit($('#profile'), async (f) => {
+    const r = await api('PUT', '/me', f); await loadMe();
+    if (r.playgroup_linked === false && f.playgroup_name) { toast(`Saved, but ${f.playgroup_name} isn't in the league's playgroup yet. Join it, then save again.`, true); return; }
+    toast(r.playgroup_linked ? 'Profile saved and Playgroup account linked' : 'Profile saved'); location.hash = '#/player/' + state.user.id;
+  });
   onSubmit($('#pw'), async (f, form) => { await api('PUT', '/me/password', f); form.reset(); toast('Password changed'); });
 };
 
@@ -1178,7 +1194,7 @@ pages.event = async ({ id }) => {
 
 function podForms(p, { asPanels = false } = {}) {
   const wrap = asPanels ? 'panel' : '';
-  return html`<details class="${wrap}" style="margin-top:.5rem"><summary>${p.table_link ? 'Change table link' : 'Set up the table'}</summary>
+  return html`<details class="${wrap}" style="margin-top:.5rem"><summary>${p.table_link ? 'Change table link' : state.playgroup?.enabled ? 'Use a different table' : 'Set up the table'}</summary>
       <p style="margin:.6rem 0"><a class="btn small" href="${PLAYGROUP_NEW}" target="_blank" rel="noopener">Create a game on Playgroup</a></p>
       <form data-link="${p.id}" class="row"><label class="sr" for="tl-${p.id}" style="position:absolute;left:-999px">Lobby link</label>
         <input id="tl-${p.id}" name="table_link" type="url" required placeholder="Paste the lobby link" value="${p.table_link}" style="flex:1;min-width:180px"><button class="small" type="submit">Save</button><p class="form-error"></p></form>
@@ -1207,6 +1223,7 @@ function podCard(p, closed = false) {
       <span class="seat" title="Turn order">${x.seat}</span><span class="thumb" ${x.commander ? raw(`data-art="${esc(x.commander)}"`) : ''}></span>
       <span><b><a href="#/player/${x.user_id}" style="color:inherit;text-decoration:none">${x.display_name}</a></b><br><small>${x.commander || 'No deck chosen'}</small> ${flagChip(x.flags, true)}</span></li>`)}</ul>
     ${!p.game_id && p.table_link ? html`<a class="btn small primary" href="${p.table_link}" target="_blank" rel="noopener">Join table</a>` : ''}
+    ${!p.game_id && !p.table_link && can && state.playgroup?.enabled ? html`<button type="button" class="small primary" data-pg-lobby="${p.id}">Start game on Playgroup</button>` : ''}
     ${!p.game_id && can ? podForms(p) : ''}
   </div>`;
 }
@@ -1218,6 +1235,7 @@ function myPodBlock(pod, eventId, myDecks, closed = false) {
     <div class="row" style="margin-top:1.2rem">
       ${pod.game_id ? html`<a class="btn" href="#/game/${pod.game_id}">See the result</a>`
         : pod.table_link ? html`<a class="btn primary" href="${pod.table_link}" target="_blank" rel="noopener">Join table on Playgroup</a>`
+        : state.playgroup?.enabled && !closed ? html`<button type="button" class="primary" data-pg-lobby="${pod.id}">Start game on Playgroup</button>`
         : html`<a class="btn primary" href="${PLAYGROUP_NEW}" target="_blank" rel="noopener">Create a table on Playgroup</a>`}
       ${me?.deck_id ? html`<button type="button" data-copy-deck="${me.deck_id}">Copy my deck for Playgroup</button>` : ''}
       ${podStatus(pod, closed)}
@@ -1279,7 +1297,7 @@ pages.pods = async () => {
       <section>
         ${detail ? html`
           ${myPod ? html`<h2>Your table · pod ${myPod.pod_no}</h2>
-            <p class="muted">Seat number is turn order. ${myPod.table_link || myPod.game_id ? '' : 'Whoever is free first: create a Playgroup table and paste the link in.'}</p>
+            <p class="muted">Seat number is turn order. ${myPod.table_link || myPod.game_id ? '' : state.playgroup?.enabled ? 'Whoever is free first: start the game on Playgroup and everyone in the pod gets the link.' : 'Whoever is free first: create a Playgroup table and paste the link in.'}</p>
             ${myPodBlock(myPod, detail.event.id, myDecks, cur.cycle?.status === 'closed')}
             <h2 style="margin-top:2.2rem">All pods</h2>` : ''}
           ${podsGrid(detail, cur.cycle?.status === 'closed')}`
@@ -1374,6 +1392,15 @@ function wireOrganiserPods(c) {
 
 // Table-link and result forms on pod cards (used by the Pods page and cycle event pages)
 function wirePods(root) {
+  for (const b of $$('[data-pg-lobby]', root)) b.onclick = async () => {
+    const tab = window.open('', '_blank');   // open now, so pop-up blockers allow it
+    b.disabled = true; b.textContent = 'Starting the table…';
+    try {
+      const r = await api('POST', `/pods/${b.dataset.pgLobby}/playgroup`, {});
+      if (tab) tab.location = r.url; else location.href = r.url;
+      toast(r.existing ? 'Someone already started this table, opening it' : 'Table started. Everyone in the pod can join from here'); route();
+    } catch (e) { tab?.close(); toast(e.message, true); b.disabled = false; b.textContent = 'Start game on Playgroup'; }
+  };
   for (const f of $$('form[data-deck-event]', root)) onSubmit(f, async (x) => { await api('PUT', `/events/${f.dataset.deckEvent}/deck`, { deck_id: x.deck_id || null }); toast('Deck saved'); route(); });
   for (const b of $$('[data-copy-deck]', root)) b.onclick = async () => copyText(await deckAsText(b.dataset.copyDeck), 'Decklist copied — paste it into Playgroup');
   for (const f of $$('form[data-link]', root)) onSubmit(f, async (x) => { await api('PUT', '/pods/' + f.dataset.link, x); toast('Table link saved'); route(); });
@@ -1464,7 +1491,7 @@ pages.sets = async (_, q) => {
 
 // ---------- organiser
 // ---------- organiser console
-const CONSOLE_TABS = [['todo', 'To do'], ['pods', 'Pods & games'], ['events', 'Events'], ['seasons', 'Seasons'], ['releases', 'Releases'], ['bans', 'Bans'], ['players', 'Players'], ['activity', 'Activity']];
+const CONSOLE_TABS = [['todo', 'To do'], ['pods', 'Pods & games'], ['events', 'Events'], ['seasons', 'Seasons'], ['releases', 'Releases'], ['bans', 'Bans'], ['players', 'Players'], ['playgroup', 'Playgroup'], ['activity', 'Activity']];
 
 pages.admin = async (_, q) => {
   if (!isAdmin()) { main.innerHTML = String(empty('Organisers only.')); return; }
@@ -1825,6 +1852,88 @@ const consoleTab = {
     };
   },
 
+  // Playgroup.gg: connection, the playgroup to use, linked players, games the sync couldn't place
+  async playgroup(con) {
+    const pgKey = (n) => String(n || '').trim().replace(/^@/, '').toLowerCase();
+    const pgd = await api('GET', '/playgroup'), podsNow = con;
+    const s = pgd.settings, chosen = pgd.playgroups.find((g) => g.id === s.id);
+    const linked = pgd.players.filter((p) => p.playgroup_user_id), named = pgd.players.filter((p) => p.playgroup_name && !p.playgroup_user_id), none = pgd.players.filter((p) => !p.playgroup_name);
+    const extra = (pgd.members || []).filter((m) => !m.linked);
+    const ago = (t) => t ? new Date(t).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'never';
+    return {
+      markup: html`<div class="grid two">
+        <section class="stack">
+          <div class="panel">
+            <h2 style="margin-top:0">Connection</h2>
+            ${!pgd.connected ? html`<p><b>Not connected yet.</b> To connect:</p>
+              <ol style="margin:0 0 .5rem 1.2rem;padding:0">
+                <li>On Playgroup.gg, open your account settings and create an API key. Use an organiser's account that's in the league's playgroup.</li>
+                <li>In Cloudflare, open Workers → progression-league → Settings → Variables and Secrets, and add a <b>Secret</b> called <code>PLAYGROUP_API_KEY</code> with the key as its value.</li>
+                <li>Come back here and pick the playgroup.</li></ol>`
+              : html`<p>${pgd.error ? html`<span class="form-error" style="display:inline">${pgd.error}</span>` : html`Connected as <b>${pgd.account}</b>.`}</p>
+              <p class="muted"><small>Results last checked ${ago(s.last_sync)}${s.last_error ? html`, <span class="form-error" style="display:inline">${s.last_error}</span>` : ''}. Playgroup is checked every 15 minutes.
+                ${plural(pgd.counts.logged || 0, 'game')} logged automatically so far.</small></p>
+              ${s.id ? html`<button type="button" class="small" id="pg-sync">Check for new games now</button> <span id="pg-sync-out" class="muted"></span>` : ''}`}
+          </div>
+          ${pgd.connected ? html`<form class="panel" id="pg-settings"><h2 style="margin-top:0">League playgroup</h2>
+            <div class="fields">
+              <div class="field"><label for="pg-id">Playgroup</label><select id="pg-id" name="playgroup_id"><option value="">Choose…</option>
+                ${pgd.playgroups.map((g) => html`<option value="${g.id}" ${g.id === s.id ? 'selected' : ''}>${g.name} (${plural(g.member_count || 0, 'member')})</option>`)}</select></div>
+              <div class="field"><label for="pg-league">Playgroup league <span class="hint">— optional</span></label><select id="pg-league" name="league_id"><option value="">None</option>
+                ${(chosen?.leagues || []).map((l) => html`<option value="${l.id}" ${l.id === s.league ? 'selected' : ''}>${l.name}${l.active ? '' : ' (ended)'}</option>`)}</select></div>
+              <div class="field"><label for="pg-bracket">Bracket for new tables <span class="hint">— optional</span></label><select id="pg-bracket" name="bracket"><option value="">Not set</option>
+                ${[1, 2, 3, 4, 5].map((n) => html`<option value="${n}" ${n === s.bracket ? 'selected' : ''}>${n}</option>`)}</select></div>
+            </div>
+            <div class="field"><label for="pg-invite">Join link for players</label><input id="pg-invite" name="invite_url" type="url" value="${s.invite}" placeholder="https://playgroup.gg/playgroups/join?playgroup_invite_token=…">
+              <small class="muted">Shown only to signed-in players who haven't linked their Playgroup account yet.</small></div>
+            <p class="form-error"></p><button class="primary" type="submit">Save</button></form>` : ''}
+        </section>
+        <section class="stack">
+          ${pgd.unmatched.length ? html`<div class="panel"><h2 style="margin-top:0">Games to sort out (${pgd.unmatched.length})</h2>
+            <p class="muted"><small>Finished Playgroup games that couldn't be matched to an open pod on their own.</small></p>
+            ${pgd.unmatched.map((g) => html`<form data-pg-game="${g.id}" style="border-top:1px solid var(--line);padding:.7rem 0">
+              <p style="margin:0 0 .3rem"><b>${dateFmt(g.ended_at)}</b>: ${g.players.map((x) => html`${x.winner ? html`<b>${x.user_name} (won)</b>` : x.user_name}${x.deck_name ? html` <small class="muted">${x.deck_name}</small>` : ''}`).reduce((a, b) => html`${a}, ${b}`)}</p>
+              <p class="muted" style="margin:0 0 .4rem"><small>${g.note}</small></p>
+              <div class="row"><select name="pod_id" style="width:auto;max-width:260px" aria-label="Pod"><option value="">Log as a game outside the pods</option>
+                ${podsNow.pods.map((p) => html`<option value="${p.id}">${p.event_name}, pod ${p.pod_no}</option>`)}</select>
+                <button class="small primary" type="submit" data-act="log">Log it</button><button class="small" type="submit" data-act="ignore">Ignore</button></div>
+              <p class="form-error"></p></form>`)}</div>` : ''}
+          <div class="panel"><h2 style="margin-top:0">Players</h2>
+            <p class="muted"><small>Players link their account by putting their Playgroup username on their profile. Only linked players' games are logged automatically.</small></p>
+            <table><tbody>
+              ${linked.map((p) => html`<tr><td>${p.display_name}</td><td>${p.playgroup_name}</td><td><span class="pill verified">Linked</span></td></tr>`)}
+              ${named.map((p) => html`<tr><td>${p.display_name}</td><td>${p.playgroup_name}</td><td><span class="pill pending">${linked.some((l) => pgKey(l.playgroup_name) === pgKey(p.playgroup_name)) ? 'Already linked to someone else' : s.id && pgd.members ? 'Not in the playgroup' : 'Not checked'}</span></td></tr>`)}
+              ${none.map((p) => html`<tr><td>${p.display_name}</td><td class="muted">—</td><td><span class="pill">No username</span></td></tr>`)}
+            </tbody></table>
+            ${extra.length ? html`<p style="margin-top:.8rem"><small class="muted">In the playgroup but not linked to anyone here: ${extra.map((m) => m.username).join(', ')}</small></p>` : ''}
+          </div>
+        </section></div>`,
+      wire() {
+        if ($('#pg-settings')) onSubmit($('#pg-settings'), async (x) => { await api('PUT', '/playgroup', x); toast('Playgroup settings saved'); route(); });
+        const sync = $('#pg-sync');
+        if (sync) sync.onclick = async () => {
+          sync.disabled = true; const tot = { logged: 0, unmatched: 0, ignored: 0 };
+          try {
+            for (let i = 0; i < 20; i++) {
+              $('#pg-sync-out').textContent = 'Checking…';
+              const r = await api('POST', '/playgroup/sync');
+              for (const k in tot) tot[k] += r[k] || 0;
+              if (!r.more) break;
+            }
+            toast(`${plural(tot.logged, 'game')} logged, ${tot.unmatched} to sort out`); route();
+          } catch (e) { $('#pg-sync-out').textContent = e.message; sync.disabled = false; }
+        };
+        for (const f of $$('form[data-pg-game]')) {
+          let act = 'log';
+          for (const b of $$('[data-act]', f)) b.onclick = () => (act = b.dataset.act);
+          onSubmit(f, async (x) => {
+            const r = await api('POST', `/playgroup/games/${f.dataset.pgGame}`, { action: act, pod_id: x.pod_id || null });
+            toast(act === 'log' ? 'Game logged' : 'Game ignored'); act === 'log' && r.game_id ? (location.hash = '#/game/' + r.game_id) : route();
+          });
+        }
+      },
+    };
+  },
   async activity() {
     const log = await api('GET', '/admin/audit');
     return {

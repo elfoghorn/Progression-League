@@ -180,3 +180,4 @@ sequenceDiagram
 | [009](adr/009-playgroup-links.md) | Playgroup Live integration by shared lobby links |
 | [010](adr/010-github-actions-deploy.md) | Deploy from GitHub Actions (superseded by Workers Builds; Actions now runs tests) |
 | [011](adr/011-seasons-swiss-elo.md) | Seasons as date ranges, points that reset, ELO that carries over, Swiss with byes |
+| [012](adr/012-playgroup-api.md) | Playgroup.gg API: one-click lobbies, linked accounts, results logged every 15 minutes |

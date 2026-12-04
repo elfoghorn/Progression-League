@@ -4,6 +4,14 @@ Each version is named after the next set in the league's progression order, star
 
 Versions are `major.minor.patch`: a new feature set bumps the middle number, a fix-only update bumps the last.
 
+## 0.8.0, The Dark (4 Dec 2026)
+- **Playgroup.gg connected** through its public API (needs the `PLAYGROUP_API_KEY` secret; see the README).
+- **Start game on Playgroup:** one click on a pod makes a private table in the league's playgroup, with the Playscore league and bracket if set, and gives the whole pod the link.
+- **Results log themselves:** every 15 minutes, new finished Playgroup games are matched to the open pod with the same players and logged as confirmed, with the winner and game length. Games that can't be placed (a guest, an unlinked player, no matching pod) wait in Console → Playgroup to be logged or ignored.
+- **Linked accounts:** players' Playgroup usernames are checked against the playgroup's members. Unlinked players see a banner with the join link, and the profile page shows whether they're linked.
+- **Console → Playgroup:** connection status, playgroup and league choice, join link, *Check for new games now*, linked players and games to sort out.
+- Database migration `0007_playgroup.sql` and a second cron trigger (every 15 minutes).
+
 ## 0.7.0, Legends (3 Dec 2026)
 - **Verify pools in bulk:** Console → To do lists every pending pool with its automatic card check. Tick pools one by one, all at once, or with *Tick the pools that passed the card check*, then *Verify* or *Reject* them together with an optional note.
 - **Set codes with any collector number** are read properly, including variant marks like `3 Gaea's Touch (drk) 77†`. Before, these lines weren't read as cards at all.

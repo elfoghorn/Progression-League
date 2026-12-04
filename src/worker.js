@@ -354,8 +354,16 @@ route('POST', '/api/auth/logout', async ({ env, req }) => {
 
 route('GET', '/api/me', async ({ env, user }) => {
   const users = (await one(env.DB, 'SELECT COUNT(*) AS n FROM users')).n;
+  let playgroup = null;
+  if (user) {
+    const s = await pgSettings(env.DB), me = await one(env.DB, 'SELECT playgroup_name, playgroup_user_id FROM users WHERE id = ?', user.id);
+    const taken = !me.playgroup_user_id && me.playgroup_name ? !!(await one(env.DB, `SELECT 1 FROM users WHERE id != ? AND playgroup_user_id IS NOT NULL
+      AND lower(trim(replace(playgroup_name, '@', ''))) = ?`, user.id, pgName(me.playgroup_name))) : false;
+    playgroup = { enabled: !!(env.PLAYGROUP_API_KEY && s.id), invite_url: s.invite, name: me.playgroup_name || '', linked: !!me.playgroup_user_id, taken };
+  }
   return json({
     user, league: { name: env.LEAGUE_NAME || 'Progression League', needs_code: !!env.LEAGUE_CODE, first_user: users === 0, private: env.PRIVATE === 'true' },
+    playgroup,
   });
 }, { public: true });
 
@@ -364,7 +372,13 @@ route('PUT', '/api/me', async ({ env, user, body }) => {
   await run(env.DB, `UPDATE users SET display_name = ?, bio = ?, avatar_card = ?, playgroup_name = ?, discord_name = ?, cube_url = ?, in_rotation = ? WHERE id = ?`,
     str(body.display_name, 48) || user.username, str(body.bio, 2000), str(body.avatar_card, 150),
     str(body.playgroup_name, 64), str(body.discord_name, 64), str(body.cube_url, 300), body.in_rotation === false ? 0 : 1, user.id);
-  return json({ ok: true });
+  const s = await pgSettings(env.DB);
+  let linked = null;
+  if (env.PLAYGROUP_API_KEY && s.id) {
+    try { await linkPlaygroupUsers(env, await pg(env, `/playgroups/${s.id}/members`)); linked = !!(await one(env.DB, 'SELECT playgroup_user_id FROM users WHERE id = ?', user.id)).playgroup_user_id; }
+    catch { /* Playgroup unreachable: the next sync links it */ }
+  }
+  return json({ ok: true, playgroup_linked: linked });
 });
 
 route('PUT', '/api/me/password', async ({ env, req, user, body }) => {
@@ -1153,14 +1167,18 @@ route('PUT', '/api/pods/:id', async ({ env, user, params, body }) => {
   return json({ ok: true });
 });
 
+// Same rule as the pod card: the deck registered for this event, else the player's latest current deck
+async function podDecks(db, podId) {
+  return new Map((await all(db, `SELECT pp.user_id, COALESCE(ee.deck_id,
+      (SELECT x.id FROM decks x WHERE x.user_id = pp.user_id AND x.status = 'current' ORDER BY x.updated_at DESC LIMIT 1)) AS deck_id
+    FROM pod_players pp JOIN pods p ON p.id = pp.pod_id JOIN rounds r ON r.id = p.round_id
+    LEFT JOIN event_entrants ee ON ee.event_id = r.event_id AND ee.user_id = pp.user_id WHERE pp.pod_id = ?`, podId)).map(e => [e.user_id, e.deck_id]));
+}
+
 route('POST', '/api/pods/:id/result', async ({ env, user, params, body }) => {
   const { pod, members } = await podWithAccess(env, user, params.id);
   need(!pod.game_id, 409, 'This pod already has a result — an organiser can change it from the game page');
-  const r = await one(env.DB, 'SELECT r.event_id FROM rounds r WHERE r.id = ?', pod.round_id);
-  // Same rule as the pod card: the deck registered for this event, else the player's latest current deck
-  const entrants = new Map((await all(env.DB, `SELECT pp.user_id, COALESCE(ee.deck_id,
-      (SELECT x.id FROM decks x WHERE x.user_id = pp.user_id AND x.status = 'current' ORDER BY x.updated_at DESC LIMIT 1)) AS deck_id
-    FROM pod_players pp LEFT JOIN event_entrants ee ON ee.event_id = ? AND ee.user_id = pp.user_id WHERE pp.pod_id = ?`, r.event_id, pod.id)).map(e => [e.user_id, e.deck_id]));
+  const entrants = await podDecks(env.DB, pod.id);
   const decks = body.decks && typeof body.decks === 'object' ? body.decks : {};
   const players = members.map(uid => ({ user_id: uid, deck_id: decks[uid] ?? entrants.get(uid) ?? null }));
   const gameId = await createGame(env, user, { ...body, players, table_link: body.table_link || pod.table_link }, pod.id);
@@ -1172,6 +1190,227 @@ route('POST', '/api/pods/:id/result', async ({ env, user, params, body }) => {
   }
   return json({ game_id: gameId });
 });
+
+// ---- Playgroup.gg (https://playgroup.gg/api-docs): lobbies, linked accounts, results
+// Needs the PLAYGROUP_API_KEY secret (created in an organiser's Playgroup account settings) and the
+// playgroup picked in the console. Playgroup has no webhooks, so results are read every 15 minutes.
+const pgBase = (env) => env.PLAYGROUP_API || 'https://playgroup.gg/api/public/v1';
+async function pg(env, path, { method = 'GET', body } = {}) {
+  need(env.PLAYGROUP_API_KEY, 400, "Playgroup isn't connected: add the PLAYGROUP_API_KEY secret in Cloudflare");
+  const res = await fetch(pgBase(env) + path, {
+    method, body: body ? JSON.stringify(body) : undefined,
+    headers: { authorization: `Bearer ${env.PLAYGROUP_API_KEY}`, accept: 'application/json', 'content-type': 'application/json',
+      'user-agent': `NerdvanaProgressionLeague/1.0 (${env.SITE_URL || 'Cloudflare Worker'})` },
+  }).catch(() => null);
+  need(res, 502, "Couldn't reach Playgroup. Try again in a minute.");
+  if (res.ok) return res.status === 204 ? null : res.json();
+  const err = await res.json().catch(() => ({}));
+  need(res.status !== 401, 502, 'Playgroup turned the API key down. Check the PLAYGROUP_API_KEY secret.');
+  need(res.status !== 429, 503, 'Playgroup asked us to slow down. Try again in a minute.');
+  need(res.status !== 403, 502, `Playgroup said no${err.error ? ': ' + err.error : ''}. The API key's account must be in the playgroup.`);
+  throw new HttpError(502, `Playgroup error ${res.status}${err.error ? ': ' + err.error : ''}`);
+}
+async function pgSettings(db) {
+  const s = await getSettings(db);
+  return { id: intOrNull(s.playgroup_id), league: intOrNull(s.playgroup_league_id), invite: s.playgroup_invite_url || '',
+    bracket: intOrNull(s.playgroup_bracket), page: intOrNull(s.playgroup_page) || 1, last_sync: s.playgroup_last_sync || '', last_error: s.playgroup_last_error || '' };
+}
+const setSetting = (db, key, value) => stmt(db, 'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, String(value ?? ''));
+
+// Match league players' Playgroup names to the playgroup's members (case doesn't matter, a leading @ is ignored).
+// If two players claim the same Playgroup account, whoever had it first keeps it.
+const pgName = (n) => String(n || '').trim().replace(/^@/, '').toLowerCase();
+async function linkPlaygroupUsers(env, roster) {
+  const db = env.DB, byName = new Map((roster || []).map(m => [pgName(m.username), m.user_id]));
+  const users = await all(db, 'SELECT id, playgroup_name, playgroup_user_id FROM users WHERE active = 1 ORDER BY id');
+  const changes = users.map(u => ({ id: u.id, want: byName.get(pgName(u.playgroup_name)) ?? null, had: u.playgroup_user_id ?? null })).filter(c => c.want !== c.had);
+  if (!changes.length) return 0;
+  const moving = new Set(changes.map(c => c.id));
+  const taken = new Set(users.filter(u => !moving.has(u.id) && u.playgroup_user_id).map(u => u.playgroup_user_id));
+  for (const c of changes) { if (c.want && taken.has(c.want)) c.want = null; else if (c.want) taken.add(c.want); }
+  const real = changes.filter(c => c.want !== c.had);
+  if (!real.length) return 0;
+  await db.batch([   // clear first so swapped names can't trip the unique index
+    stmt(db, 'UPDATE users SET playgroup_user_id = NULL WHERE id IN (SELECT value FROM json_each(?))', JSON.stringify(real.map(c => c.id))),
+    ...real.filter(c => c.want).map(c => stmt(db, 'UPDATE users SET playgroup_user_id = ? WHERE id = ?', c.want, c.id)),
+  ]);
+  return real.length;
+}
+
+// One-click lobby: a private table in the league's playgroup for this pod
+route('POST', '/api/pods/:id/playgroup', async ({ env, user, params, body }) => {
+  const db = env.DB;
+  const { pod, members } = await podWithAccess(env, user, params.id);
+  need(!pod.game_id, 409, 'This pod has already played');
+  if (pod.table_link && !body.fresh) return json({ url: pod.table_link, existing: true });
+  const s = await pgSettings(db);
+  need(s.id, 400, "Playgroup isn't set up yet: an organiser picks the playgroup in Console → Playgroup");
+  const r = await pg(env, '/live_sessions', { method: 'POST', body: {
+    player_amount: Math.min(6, Math.max(2, members.length)), life_amount: 40, playgroup_id: s.id,
+    ...(s.league ? { league_id: s.league } : {}), ...(s.bracket ? { bracket: s.bracket } : {}),
+    discoverable: false, client_identifier: `progression-league-pod-${pod.id}`,
+  } });
+  const url = String(r?.url || '');
+  need(/^https:\/\/([a-z0-9-]+\.)?playgroup\.gg\//i.test(url), 502, "Playgroup didn't send back a table link");
+  await run(db, 'UPDATE pods SET table_link = ? WHERE id = ?', url, pod.id);
+  await audit(db, user.id, 'playgroup_lobby', `pod #${pod.id}`);
+  return json({ url });
+});
+
+// Pull finished games from Playgroup and log each against the open pod with the same players.
+// Small batches keep each run inside the free plan's per-request limits; the next run carries on.
+const PG_PER_RUN = 3, PG_PAGE = 50;
+async function syncPlaygroup(env) {
+  const db = env.DB, s = await pgSettings(db);
+  if (!env.PLAYGROUP_API_KEY || !s.id) return { skipped: true };
+  const result = { logged: 0, unmatched: 0, ignored: 0, more: false };
+  try {
+    await linkPlaygroupUsers(env, await pg(env, `/playgroups/${s.id}/members`));
+    const users = new Map((await all(db, 'SELECT id, playgroup_user_id FROM users WHERE playgroup_user_id IS NOT NULL')).map(u => [u.playgroup_user_id, u.id]));
+    const openPods = (await all(db, `SELECT p.id, p.table_link, group_concat(pp.user_id) AS players, r.round_no
+      FROM pods p JOIN pod_players pp ON pp.pod_id = p.id JOIN rounds r ON r.id = p.round_id JOIN events e ON e.id = r.event_id
+      LEFT JOIN cycles c ON c.event_id = e.id
+      WHERE p.game_id IS NULL AND e.status != 'finished' AND (c.id IS NULL OR c.status != 'closed')
+      GROUP BY p.id ORDER BY r.round_no, p.id`)).map(p => ({ ...p, key: p.players.split(',').map(Number).sort((a, b) => a - b).join(',') }));
+    let page = s.page, budget = PG_PER_RUN, ascending = null;
+    for (let n = 0; n < 4 && budget > 0; n++, page++) {
+      const games = await pg(env, `/playgroups/${s.id}/games?page=${page}&limit=${PG_PAGE}`);
+      if (!Array.isArray(games) || !games.length) { page = Math.max(1, page - 1); break; }
+      if (ascending === null && games.length > 1) ascending = games[0].id < games[games.length - 1].id;
+      const seen = new Set((await all(db, 'SELECT id FROM playgroup_games WHERE id IN (SELECT value FROM json_each(?))', JSON.stringify(games.map(g => g.id)))).map(r => r.id));
+      const fresh = games.filter(g => g.ended_at && !seen.has(g.id)).sort((a, b) => String(a.ended_at).localeCompare(String(b.ended_at)));
+      for (const g of fresh) {
+        if (budget-- <= 0) { result.more = true; break; }
+        const out = await importPlaygroupGame(env, g, users, openPods);
+        result[out]++;
+      }
+      // Newest-first lists: stop at the first page with nothing new. Oldest-first: remember the last full page.
+      if (ascending === false && !fresh.length) break;
+      if (ascending !== false && games.length < PG_PAGE) break;
+      if (ascending === false) page = 0;   // always start from the newest page next time
+    }
+    await db.batch([setSetting(db, 'playgroup_page', ascending === false ? 1 : Math.max(1, page)), setSetting(db, 'playgroup_last_sync', new Date().toISOString()), setSetting(db, 'playgroup_last_error', '')]);
+  } catch (e) {
+    await db.batch([setSetting(db, 'playgroup_last_error', e.message), setSetting(db, 'playgroup_last_sync', new Date().toISOString())]);
+    result.error = e.message;
+  }
+  console.log(JSON.stringify({ event: 'playgroup_sync', ...result }));
+  return result;
+}
+
+async function importPlaygroupGame(env, g, users, openPods) {
+  const db = env.DB;
+  const parts = (g.participations || []).map(p => ({ pg_user_id: p.user_id, user_name: p.user_name, deck_name: p.deck_name, winner: !!p.winner, user_id: users.get(p.user_id) ?? null }));
+  const save = (status, note, gameId = null) => run(db, `INSERT OR IGNORE INTO playgroup_games (id, started_at, ended_at, players_json, status, game_id, note) VALUES (?,?,?,?,?,?,?)`,
+    g.id, g.started_at || null, g.ended_at || null, JSON.stringify(parts), status, gameId, note);
+  const linked = parts.filter(p => p.user_id);
+  if (!linked.length) { await save('ignored', 'No league players in this game'); return 'ignored'; }
+  if (linked.length < parts.length) {
+    await save('unmatched', `Not linked to a league account: ${parts.filter(p => !p.user_id).map(p => p.user_name || 'guest').join(', ')}`);
+    return 'unmatched';
+  }
+  const key = linked.map(p => p.user_id).sort((a, b) => a - b).join(',');
+  const idx = openPods.findIndex(p => p.key === key);
+  if (idx < 0) { await save('unmatched', 'No open pod has exactly these players'); return 'unmatched'; }
+  const pod = openPods.splice(idx, 1)[0];
+  const gameId = await logPlaygroupGame(env, g, parts, pod.id, pod.table_link);
+  await save('logged', null, gameId);
+  return 'logged';
+}
+
+async function logPlaygroupGame(env, g, parts, podId, tableLink = '') {
+  const db = env.DB;
+  const winners = parts.filter(p => p.winner && p.user_id);
+  const decks = podId ? await podDecks(db, podId) : new Map((await all(db, `SELECT u.id AS user_id,
+      (SELECT x.id FROM decks x WHERE x.user_id = u.id AND x.status = 'current' ORDER BY x.updated_at DESC LIMIT 1) AS deck_id
+      FROM users u WHERE u.id IN (SELECT value FROM json_each(?))`, JSON.stringify(parts.map(p => p.user_id).filter(Boolean)))).map(r => [r.user_id, r.deck_id]));
+  const mins = g.started_at && g.ended_at ? Math.round((Date.parse(g.ended_at) - Date.parse(g.started_at)) / 60000) : null;
+  const system = { id: null, role: 'admin' };   // results from Playgroup count as confirmed
+  const gameId = await createGame(env, system, {
+    played_on: String(g.ended_at || g.started_at || '').slice(0, 10) || today(),
+    duration_min: mins > 0 ? mins : null, winner_id: winners.length === 1 ? winners[0].user_id : null,
+    players: parts.filter(p => p.user_id).map(p => ({ user_id: p.user_id, deck_id: decks.get(p.user_id) ?? null })),
+    platform: 'Playgroup Live', table_link: tableLink || '', notes: `Logged automatically from Playgroup (game ${g.id}).`,
+  }, podId);
+  await run(db, 'UPDATE games SET playgroup_game_id = ? WHERE id = ?', g.id, gameId);
+  await refreshGameStatus(env, gameId);
+  return gameId;
+}
+
+route('GET', '/api/playgroup', async ({ env }) => {
+  const db = env.DB, s = await pgSettings(db);
+  const out = { connected: !!env.PLAYGROUP_API_KEY, settings: s, playgroups: [], members: null, error: null };
+  const [players, games] = await Promise.all([
+    all(db, 'SELECT id, display_name, playgroup_name, playgroup_user_id FROM users WHERE active = 1 ORDER BY display_name COLLATE NOCASE'),
+    all(db, `SELECT * FROM playgroup_games WHERE status = 'unmatched' ORDER BY ended_at DESC LIMIT 50`),
+  ]);
+  out.players = players; out.unmatched = games.map(g => ({ ...g, players: JSON.parse(g.players_json), players_json: undefined }));
+  out.counts = Object.fromEntries((await all(db, 'SELECT status, COUNT(*) AS n FROM playgroup_games GROUP BY status')).map(r => [r.status, r.n]));
+  if (!out.connected) return json(out);
+  try {
+    const me = await pg(env, '/me');
+    out.account = me.username;
+    out.playgroups = (await pg(env, `/users/${me.id}/playgroups`)).map(p => ({ id: p.id, name: p.name, member_count: p.member_count, leagues: p.leagues || [] }));
+    if (s.id) {
+      const roster = await pg(env, `/playgroups/${s.id}/members`);
+      await linkPlaygroupUsers(env, roster);
+      const linked = new Set((await all(db, 'SELECT playgroup_user_id FROM users WHERE playgroup_user_id IS NOT NULL')).map(r => r.playgroup_user_id));
+      out.players = await all(db, 'SELECT id, display_name, playgroup_name, playgroup_user_id FROM users WHERE active = 1 ORDER BY display_name COLLATE NOCASE');
+      out.members = roster.map(m => ({ user_id: m.user_id, username: m.username, admin: !!m.admin, joined_at: m.joined_at, linked: linked.has(m.user_id) }));
+    }
+  } catch (e) { out.error = e.message; }
+  return json(out);
+}, { admin: true });
+
+route('PUT', '/api/playgroup', async ({ env, user, body }) => {
+  const db = env.DB;
+  const invite = str(body.invite_url, 300);
+  need(!invite || /^https:\/\/([a-z0-9-]+\.)?playgroup\.gg\//i.test(invite), 400, 'The join link should start https://playgroup.gg/');
+  const bracket = intOrNull(body.bracket);
+  need(!bracket || (bracket >= 1 && bracket <= 5), 400, 'Bracket is 1 to 5');
+  const id = intOrNull(body.playgroup_id), old = await pgSettings(db);
+  await db.batch([setSetting(db, 'playgroup_id', id || ''), setSetting(db, 'playgroup_league_id', intOrNull(body.league_id) || ''),
+    setSetting(db, 'playgroup_invite_url', invite), setSetting(db, 'playgroup_bracket', bracket || ''),
+    ...(id !== old.id ? [setSetting(db, 'playgroup_page', 1)] : [])]);
+  await audit(db, user.id, 'playgroup_settings', `playgroup ${id || 'none'}`);
+  return json({ ok: true });
+}, { admin: true });
+
+route('POST', '/api/playgroup/sync', async ({ env }) => {
+  const r = await syncPlaygroup(env);
+  need(!r.skipped, 400, 'Connect Playgroup and pick the playgroup first');
+  need(!r.error, 502, r.error);
+  return json(r);
+}, { admin: true });
+
+// An organiser deals with a game the sync couldn't place: log it (optionally into a pod) or ignore it
+route('POST', '/api/playgroup/games/:id', async ({ env, user, params, body }) => {
+  const db = env.DB;
+  const g = await one(db, 'SELECT * FROM playgroup_games WHERE id = ?', intOrNull(params.id));
+  need(g, 404, 'Not found');
+  need(g.status === 'unmatched', 409, 'That game has already been dealt with');
+  if (body.action === 'ignore') {
+    await run(db, `UPDATE playgroup_games SET status = 'ignored', note = ? WHERE id = ?`, `Ignored by ${user.display_name}`, g.id);
+    return json({ ok: true });
+  }
+  need(body.action === 'log', 400, 'Bad action');
+  const parts = JSON.parse(g.players_json);
+  // refresh links: a player may have linked their account since
+  const ids = new Map((await all(db, 'SELECT id, playgroup_user_id FROM users WHERE playgroup_user_id IS NOT NULL')).map(u => [u.playgroup_user_id, u.id]));
+  for (const p of parts) p.user_id = ids.get(p.pg_user_id) ?? null;
+  need(parts.filter(p => p.user_id).length >= 2, 400, 'At least two players need linked accounts before this can be logged');
+  let podId = intOrNull(body.pod_id), link = '';
+  if (podId) {
+    const pod = await one(db, 'SELECT id, game_id, table_link FROM pods WHERE id = ?', podId);
+    need(pod && !pod.game_id, 409, 'That pod already has a result');
+    const members = (await all(db, 'SELECT user_id FROM pod_players WHERE pod_id = ?', podId)).map(r => r.user_id).sort().join(',');
+    need(members === parts.map(p => p.user_id).filter(Boolean).sort().join(','), 400, "That pod's players don't match this game");
+    link = pod.table_link;
+  }
+  const gameId = await logPlaygroupGame(env, { id: g.id, started_at: g.started_at, ended_at: g.ended_at }, parts, podId, link);
+  await run(db, `UPDATE playgroup_games SET status = 'logged', game_id = ?, players_json = ?, note = ? WHERE id = ?`, gameId, JSON.stringify(parts), `Logged by ${user.display_name}`, g.id);
+  return json({ ok: true, game_id: gameId });
+}, { admin: true });
 
 // ---- pod cycles (weekly / fortnightly four-player pods)
 const SETTING_RULES = {
@@ -1628,7 +1867,7 @@ route('GET', '/api/admin/export', async ({ env }) => {
 // ---------------------------------------------------------------- entry
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runSchedule(env));
+    ctx.waitUntil(event.cron === '0 7 * * *' ? runSchedule(env).then(() => syncPlaygroup(env)) : syncPlaygroup(env));
   },
 
   async fetch(req, env, ctx) {

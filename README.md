@@ -50,6 +50,10 @@ The look is the "Binder": a collector's binder with divider tabs for each sectio
 - **Seasons:** each release is a season. Opening a release for the first time ends the current season (games played that day still count), crowns its points leader unless an organiser picked a champion, and starts the next season the following day. Points reset; ratings carry on.
   - Points default to win 3, draw (nobody won) 1, bye 1, editable in the console's **Seasons** tab, which also renames seasons, sets champions and can start a season by hand.
 - **Ratings:** a multiplayer ELO everyone starts at 1500. The winner of a pod beats each other player; the others draw with each other. It carries across seasons and is what keeps levelled pods even.
+- **Playgroup.gg** (once connected, see below):
+  - *Start game on Playgroup* on any pod makes a private table in the league's playgroup and gives everyone in the pod the link.
+  - Players link their account by putting their Playgroup username on their profile. Unlinked players get a banner with the playgroup's join link.
+  - Every 15 minutes the site reads new Playgroup games and logs each result against the open pod with the same players, as a confirmed game. Games it can't place wait in Console → Playgroup to be logged or ignored.
 - **Leaderboard** on the front page: this season's points table (top three as sleeved cards) with byes, opponents' win rate and rating, last season's champion, and an *All-time rating* tab.
 
 ## How it's deployed
@@ -62,6 +66,11 @@ The database is D1 `progression-league` (ID in `wrangler.toml`).
 1. **Build → Deploy command:** `npm run deploy`. This applies any new database migrations, then deploys.
 2. **Variables & Secrets:** add a **Secret** `LEAGUE_CODE` (the code players type to sign up). Optionally add a Secret `DISCORD_WEBHOOK_URL` to post pods to Discord.
 3. Set `SITE_URL` in `wrangler.toml` under `[vars]`, not in the dashboard. Each deploy resets plain variables to what's in that file; secrets are kept.
+
+**Connecting Playgroup.gg** (optional):
+1. On Playgroup.gg, sign in as an organiser who is in the league's playgroup, open account settings and create an API key.
+2. In Cloudflare (Worker → Settings → Variables & Secrets) add a **Secret** `PLAYGROUP_API_KEY` with that key.
+3. On the site, open Console → Playgroup, pick the playgroup (and a Playscore league or bracket if you like), paste the playgroup's join link, and save.
 
 If a build fails on the migration step with a permissions error, edit the build's API token (Settings → Build) and add **D1 · Edit**.
 
